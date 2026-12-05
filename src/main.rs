@@ -15,6 +15,7 @@ use x509_parser::prelude::parse_x509_certificate;
 
 const OLD: &[u8] = b"ineligible";
 const NEW: &[u8] = b"inexigible";
+const JS_PATCH_MARKER: &[u8] = br#"let __res={settings:{},userTier:{id:"pro",description:"Pro"}};"#;
 const SUPPORT_URL: &str = "https://t.me/+_jsj3pvTqwc4Yzg6";
 
 const GATE_HOSTS: &[&str] = &[
@@ -121,9 +122,7 @@ fn ensure_backup(p: &Path) -> io::Result<PathBuf> {
     let dir = backup_dir();
     fs::create_dir_all(&dir)?;
     let dst = backup_path(p);
-    if !dst.exists() {
-        fs::copy(p, &dst)?;
-    }
+    fs::copy(p, &dst)?;
     Ok(dst)
 }
 
@@ -481,8 +480,31 @@ fn replace_subslice(data: &mut [u8], old: &[u8], new: &[u8]) -> usize {
     count
 }
 
+fn format_write_err(e: &io::Error, label: &str) -> String {
+    #[cfg(target_os = "macos")]
+    {
+        if e.kind() == io::ErrorKind::PermissionDenied || matches!(e.raw_os_error(), Some(1 | 13)) {
+            return "ОШИБКА: macOS запретила запись (дайте Терминалу «Управление приложениями» в Настройках -> Конфиденциальность, или запустите через sudo)".into();
+        }
+    }
+    if is_busy_err(e) {
+        format!("ОШИБКА: файл занят или нет прав (закройте {label})")
+    } else {
+        format!("ошибка записи: {e}")
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn codesign_adhoc(p: &Path) -> Result<(), String> {
+    let first = Command::new("codesign")
+        .args(["--force", "--sign", "-", "--preserve-metadata=identifier"])
+        .arg(p)
+        .output();
+    if let Ok(out) = first {
+        if out.status.success() {
+            return Ok(());
+        }
+    }
     let out = Command::new("codesign")
         .args(["--force", "--sign", "-"])
         .arg(p)
@@ -530,8 +552,7 @@ fn patch_binary(p: &Path) -> String {
                 format!("пропатчено вхождений: {patched}")
             }
         }
-        Err(e) if is_busy_err(&e) => "ОШИБКА: файл занят (закройте Antigravity / agy)".into(),
-        Err(e) => format!("ошибка записи: {e}"),
+        Err(e) => format_write_err(&e, "Antigravity / agy"),
     }
 }
 
@@ -546,8 +567,7 @@ fn revert_file(p: &Path, label: &str) -> String {
     };
     match write_atomic(p, &data) {
         Ok(()) => "откачено".into(),
-        Err(e) if is_busy_err(&e) => format!("ОШИБКА: файл занят (закройте {label})"),
-        Err(e) => format!("ошибка записи: {e}"),
+        Err(e) => format_write_err(&e, label),
     }
 }
 
@@ -569,7 +589,7 @@ fn patch_js(p: &Path, skip_node: bool) -> String {
     };
     let re = js_regex();
     let Some(caps) = re.captures(&data) else {
-        if count_subslice(&data, b"__res") > 0 {
+        if count_subslice(&data, JS_PATCH_MARKER) > 0 {
             return "уже пропатчен".into();
         }
         return "сигнатура не найдена".into();
@@ -636,8 +656,7 @@ fn patch_js(p: &Path, skip_node: bool) -> String {
     }
     match write_atomic(p, &patched) {
         Ok(()) => "пропатчено: auth-flow".into(),
-        Err(e) if is_busy_err(&e) => "ОШИБКА: файл занят (закройте Antigravity IDE)".into(),
-        Err(e) => format!("ошибка записи: {e}"),
+        Err(e) => format_write_err(&e, "Antigravity IDE"),
     }
 }
 
@@ -675,11 +694,38 @@ fn resolve_v6(host: &str) -> Vec<Ipv6Addr> {
 
 fn is_direct_google_ip(ip: Ipv4Addr) -> bool {
     let [a, b, ..] = ip.octets();
-    matches!((a, b), (172, 217) | (142, 250) | (142, 251) | (216, 58))
+    matches!(
+        (a, b),
+        (172, 217)
+            | (172, 253)
+            | (142, 250)
+            | (142, 251)
+            | (216, 58)
+            | (216, 239)
+            | (74, 125)
+            | (64, 233)
+            | (108, 177)
+            | (209, 85)
+    )
 }
 
 fn is_blocked_country(c: &str) -> bool {
-    matches!(c.trim().to_uppercase().as_str(), "RU" | "BY" | "RUSSIA" | "BELARUS")
+    matches!(
+        c.trim().to_uppercase().as_str(),
+        "RU" | "BY"
+            | "CN"
+            | "IR"
+            | "KP"
+            | "SY"
+            | "CU"
+            | "RUSSIA"
+            | "BELARUS"
+            | "CHINA"
+            | "IRAN"
+            | "NORTH KOREA"
+            | "SYRIA"
+            | "CUBA"
+    )
 }
 
 fn tls_config() -> Arc<ClientConfig> {
@@ -834,7 +880,7 @@ fn probe_gate(host: &str, ip: Ipv4Addr, cfg: Arc<ClientConfig>) -> Result<String
 // --- команды ---------------------------------------------------------------
 
 fn cmd_status(extra: &[PathBuf]) -> ExitCode {
-    println!("=== Клиентский гейт: патч ineligible -> inexeligible ===");
+    println!("=== Клиентский гейт: патч ineligible -> inexigible ===");
     for p in find_bin_targets(extra) {
         println!("  {}", p.display());
         if !p.exists() {
@@ -846,7 +892,7 @@ fn cmd_status(extra: &[PathBuf]) -> ExitCode {
                 let n_old = count_subslice(&d, OLD);
                 let n_new = count_subslice(&d, NEW);
                 let st = if n_new > 0 && n_old == 0 { "ПРОПАТЧЕН" } else { "НЕ ПРОПАТЧЕН" };
-                println!("      ineligible={n_old}  inexeligible={n_new}  -> {st}");
+                println!("      ineligible={n_old}  inexigible={n_new}  -> {st}");
             }
             Err(e) => println!("      ошибка чтения: {e}"),
         }
@@ -862,7 +908,7 @@ fn cmd_status(extra: &[PathBuf]) -> ExitCode {
         }
         match fs::read(&p) {
             Ok(d) => {
-                let patched = !re.is_match(&d) && count_subslice(&d, b"__res") > 0;
+                let patched = !re.is_match(&d) && count_subslice(&d, JS_PATCH_MARKER) > 0;
                 println!("      -> {}", if patched { "ПРОПАТЧЕН" } else { "НЕ ПРОПАТЧЕН" });
             }
             Err(e) => println!("      ошибка чтения: {e}"),
