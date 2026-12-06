@@ -5,6 +5,7 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,6 +13,74 @@ use regex::bytes::{Regex, RegexBuilder};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use rustls_pki_types::ServerName;
 use x509_parser::prelude::parse_x509_certificate;
+
+static IS_RU: AtomicBool = AtomicBool::new(true);
+
+fn is_ru() -> bool {
+    IS_RU.load(Ordering::Relaxed)
+}
+
+fn set_ru(v: bool) {
+    IS_RU.store(v, Ordering::Relaxed);
+}
+
+fn tr<'a>(ru: &'a str, en: &'a str) -> &'a str {
+    if is_ru() { ru } else { en }
+}
+
+#[cfg(windows)]
+fn detect_system_ru() -> bool {
+    extern "system" {
+        fn GetUserDefaultUILanguage() -> u16;
+    }
+    let id = unsafe { GetUserDefaultUILanguage() };
+    (id & 0x03ff) == 0x19 // LANG_RUSSIAN
+}
+
+#[cfg(not(windows))]
+fn detect_system_ru() -> bool {
+    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(val) = env::var(var) {
+            let v = val.trim().to_lowercase();
+            if !v.is_empty() && v != "c" && v != "posix" {
+                return v.starts_with("ru");
+            }
+        }
+    }
+    false
+}
+
+fn init_language(args: &[String]) -> Vec<String> {
+    let mut forced: Option<bool> = env::var("AG_UNBLOCK_LANG").ok().and_then(|v| match v.trim().to_lowercase().as_str() {
+        "ru" | "ru_ru" => Some(true),
+        "en" | "en_us" | "en_gb" => Some(false),
+        _ => None,
+    });
+    let mut rest = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--lang" && i + 1 < args.len() {
+            match args[i + 1].trim().to_lowercase().as_str() {
+                "ru" => forced = Some(true),
+                "en" => forced = Some(false),
+                _ => {}
+            }
+            i += 2;
+        } else if let Some(val) = args[i].strip_prefix("--lang=") {
+            match val.trim().to_lowercase().as_str() {
+                "ru" => forced = Some(true),
+                "en" => forced = Some(false),
+                _ => {}
+            }
+            i += 1;
+        } else {
+            rest.push(args[i].clone());
+            i += 1;
+        }
+    }
+    set_ru(forced.unwrap_or_else(detect_system_ru));
+    rest
+}
 
 const OLD: &[u8] = b"ineligible";
 const NEW: &[u8] = b"inexigible";
@@ -226,7 +295,7 @@ fn expand_custom_path(p: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
 fn save_custom_path(raw: &str) -> String {
     let p = clean_path(raw);
     if !p.exists() {
-        return format!("путь не найден: {}", p.display());
+        return format!("{}: {}", tr("путь не найден", "path not found"), p.display());
     }
     let (bins, jss) = expand_custom_path(&p);
     let saved = load_saved_paths();
@@ -248,7 +317,13 @@ fn save_custom_path(raw: &str) -> String {
             let _ = writeln!(f, "{}", p.display());
         }
     }
-    format!("добавлено: {} (найдено целей: {})", p.display(), bins.len() + jss.len())
+    format!(
+        "{}: {} ({}: {})",
+        tr("добавлено", "added"),
+        p.display(),
+        tr("найдено целей", "targets found"),
+        bins.len() + jss.len()
+    )
 }
 
 fn dedup_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
@@ -484,13 +559,20 @@ fn format_write_err(e: &io::Error, label: &str) -> String {
     #[cfg(target_os = "macos")]
     {
         if e.kind() == io::ErrorKind::PermissionDenied || matches!(e.raw_os_error(), Some(1 | 13)) {
-            return "ОШИБКА: macOS запретила запись (дайте Терминалу «Управление приложениями» в Настройках -> Конфиденциальность, или запустите через sudo)".into();
+            return tr(
+                "ОШИБКА: macOS запретила запись (дайте Терминалу «Управление приложениями» в Настройках -> Конфиденциальность, или запустите через sudo)",
+                "ERROR: macOS blocked write (grant Terminal 'App Management' in System Settings -> Privacy & Security, or run with sudo)",
+            )
+            .into();
         }
     }
     if is_busy_err(e) {
-        format!("ОШИБКА: файл занят или нет прав (закройте {label})")
+        format!(
+            "{} ({label})",
+            tr("ОШИБКА: файл занят или нет прав — закройте", "ERROR: file is busy or permission denied — close")
+        )
     } else {
-        format!("ошибка записи: {e}")
+        format!("{}: {e}", tr("ошибка записи", "write error"))
     }
 }
 
@@ -509,33 +591,37 @@ fn codesign_adhoc(p: &Path) -> Result<(), String> {
         .args(["--force", "--sign", "-"])
         .arg(p)
         .output()
-        .map_err(|e| format!("не удалось запустить codesign: {e}"))?;
+        .map_err(|e| format!("{}: {e}", tr("не удалось запустить codesign", "failed to run codesign")))?;
     if out.status.success() {
         Ok(())
     } else {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(if stderr.is_empty() { format!("код выхода {}", out.status) } else { stderr })
+        Err(if stderr.is_empty() {
+            format!("{} {}", tr("код выхода", "exit code"), out.status)
+        } else {
+            stderr
+        })
     }
 }
 
 fn patch_binary(p: &Path) -> String {
     if !p.exists() {
-        return "нет файла".into();
+        return tr("нет файла", "not found").into();
     }
     let mut data = match fs::read(p) {
         Ok(d) => d,
-        Err(e) => return format!("ошибка чтения: {e}"),
+        Err(e) => return format!("{}: {e}", tr("ошибка чтения", "read error")),
     };
     let n_old = count_subslice(&data, OLD);
     let n_new = count_subslice(&data, NEW);
     if n_new > 0 && n_old == 0 {
-        return format!("уже пропатчен ({n_new} вхожд.)");
+        return format!("{} ({n_new} {})", tr("уже пропатчен", "already patched"), tr("вхожд.", "matches"));
     }
     if n_old == 0 {
-        return "литерал не найден - нечего патчить".into();
+        return tr("литерал не найден - нечего патчить", "literal not found - nothing to patch").into();
     }
     if let Err(e) = ensure_backup(p) {
-        return format!("ошибка бэкапа: {e}");
+        return format!("{}: {e}", tr("ошибка бэкапа", "backup error"));
     }
     let patched = replace_subslice(&mut data, OLD, NEW);
     match write_atomic(p, &data) {
@@ -543,13 +629,17 @@ fn patch_binary(p: &Path) -> String {
             #[cfg(target_os = "macos")]
             {
                 match codesign_adhoc(p) {
-                    Ok(()) => format!("пропатчено вхождений: {patched} (codesign OK)"),
-                    Err(e) => format!("пропатчено вхождений: {patched}, ОШИБКА codesign: {e}"),
+                    Ok(()) => format!("{}: {patched} (codesign OK)", tr("пропатчено вхождений", "patched occurrences")),
+                    Err(e) => format!(
+                        "{}: {patched}, {}: {e}",
+                        tr("пропатчено вхождений", "patched occurrences"),
+                        tr("ОШИБКА codesign", "codesign ERROR")
+                    ),
                 }
             }
             #[cfg(not(target_os = "macos"))]
             {
-                format!("пропатчено вхождений: {patched}")
+                format!("{}: {patched}", tr("пропатчено вхождений", "patched occurrences"))
             }
         }
         Err(e) => format_write_err(&e, "Antigravity / agy"),
@@ -559,14 +649,14 @@ fn patch_binary(p: &Path) -> String {
 fn revert_file(p: &Path, label: &str) -> String {
     let b = backup_path(p);
     if !b.exists() {
-        return "бэкапа нет".into();
+        return tr("бэкапа нет", "no backup").into();
     }
     let data = match fs::read(&b) {
         Ok(d) => d,
-        Err(e) => return format!("ошибка чтения бэкапа: {e}"),
+        Err(e) => return format!("{}: {e}", tr("ошибка чтения бэкапа", "backup read error")),
     };
     match write_atomic(p, &data) {
-        Ok(()) => "откачено".into(),
+        Ok(()) => tr("откачено", "reverted").into(),
         Err(e) => format_write_err(&e, label),
     }
 }
@@ -581,18 +671,18 @@ fn brace_balance(span: &[u8]) -> isize {
 
 fn patch_js(p: &Path, skip_node: bool) -> String {
     if !p.exists() {
-        return "нет файла".into();
+        return tr("нет файла", "not found").into();
     }
     let data = match fs::read(p) {
         Ok(d) => d,
-        Err(e) => return format!("ошибка чтения: {e}"),
+        Err(e) => return format!("{}: {e}", tr("ошибка чтения", "read error")),
     };
     let re = js_regex();
     let Some(caps) = re.captures(&data) else {
         if count_subslice(&data, JS_PATCH_MARKER) > 0 {
-            return "уже пропатчен".into();
+            return tr("уже пропатчен", "already patched").into();
         }
-        return "сигнатура не найдена".into();
+        return tr("сигнатура не найдена", "signature not found").into();
     };
 
     let m = caps.get(0).unwrap();
@@ -623,7 +713,11 @@ fn patch_js(p: &Path, skip_node: bool) -> String {
 
     let old_span = &data[m.start()..m.end()];
     if brace_balance(old_span) != brace_balance(payload.as_bytes()) {
-        return "ОТКАЗ: баланс скобок не совпадает, файл не тронут".into();
+        return tr(
+            "ОТКАЗ: баланс скобок не совпадает, файл не тронут",
+            "ABORT: brace balance mismatch, file untouched",
+        )
+        .into();
     }
 
     let mut patched = Vec::with_capacity(data.len() - old_span.len() + payload.len());
@@ -635,27 +729,35 @@ fn patch_js(p: &Path, skip_node: bool) -> String {
         let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("main");
         let tmp = p.with_file_name(format!("{stem}.ag-unblock-check.js"));
         if let Err(e) = fs::write(&tmp, &patched) {
-            return format!("ошибка записи temp-файла: {e}");
+            return format!("{}: {e}", tr("ошибка записи temp-файла", "temp file write error"));
         }
         let res = Command::new("node").arg("--check").arg(&tmp).output();
         let _ = fs::remove_file(&tmp);
         match res {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return "node не найден - запись пропущена (запустите с --no-node для обхода проверки)".into();
+                return tr(
+                    "node не найден - запись пропущена (запустите с --no-node для обхода проверки)",
+                    "node not found - write skipped (run with --no-node to bypass syntax check)",
+                )
+                .into();
             }
-            Err(e) => return format!("ошибка запуска node: {e}"),
+            Err(e) => return format!("{}: {e}", tr("ошибка запуска node", "node launch error")),
             Ok(out) if !out.status.success() => {
-                return "ОТКАЗ: синтаксис не проходит проверку, файл не тронут".into();
+                return tr(
+                    "ОТКАЗ: синтаксис не проходит проверку, файл не тронут",
+                    "ABORT: syntax check failed, file untouched",
+                )
+                .into();
             }
             Ok(_) => {}
         }
     }
 
     if let Err(e) = ensure_backup(p) {
-        return format!("ошибка бэкапа: {e}");
+        return format!("{}: {e}", tr("ошибка бэкапа", "backup error"));
     }
     match write_atomic(p, &patched) {
-        Ok(()) => "пропатчено: auth-flow".into(),
+        Ok(()) => tr("пропатчено: auth-flow", "patched: auth-flow").into(),
         Err(e) => format_write_err(&e, "Antigravity IDE"),
     }
 }
@@ -837,17 +939,17 @@ fn google_geo_country(cfg: Arc<ClientConfig>) -> Option<String> {
 
 fn cert_info(host: &str, ip: Ipv4Addr, cfg: Arc<ClientConfig>) -> String {
     match connect_tls(host, ip, cfg) {
-        Err(e) => format!("ошибка TLS: {e}"),
+        Err(e) => format!("{}: {e}", tr("ошибка TLS", "TLS error")),
         Ok(stream) => {
             let Some(certs) = stream.conn.peer_certificates() else {
-                return "ошибка TLS: нет сертификата".into();
+                return tr("ошибка TLS: нет сертификата", "TLS error: no certificate").into();
             };
             let Some(leaf) = certs.first() else {
-                return "ошибка TLS: пустая цепочка".into();
+                return tr("ошибка TLS: пустая цепочка", "TLS error: empty chain").into();
             };
             match parse_x509_certificate(leaf.as_ref()) {
                 Ok((_, x509)) => format!("{} / {}", x509.issuer(), x509.subject()),
-                Err(e) => format!("ошибка X509: {e}"),
+                Err(e) => format!("{}: {e}", tr("ошибка X509", "X509 error")),
             }
         }
     }
@@ -880,52 +982,78 @@ fn probe_gate(host: &str, ip: Ipv4Addr, cfg: Arc<ClientConfig>) -> Result<String
 // --- команды ---------------------------------------------------------------
 
 fn cmd_status(extra: &[PathBuf]) -> ExitCode {
-    println!("=== Клиентский гейт: патч ineligible -> inexigible ===");
+    println!(
+        "{}",
+        tr(
+            "=== Клиентский гейт: патч ineligible -> inexigible ===",
+            "=== Client gate: ineligible -> inexigible patch ==="
+        )
+    );
     for p in find_bin_targets(extra) {
         println!("  {}", p.display());
         if !p.exists() {
-            println!("      нет файла");
+            println!("      {}", tr("нет файла", "not found"));
             continue;
         }
         match fs::read(&p) {
             Ok(d) => {
                 let n_old = count_subslice(&d, OLD);
                 let n_new = count_subslice(&d, NEW);
-                let st = if n_new > 0 && n_old == 0 { "ПРОПАТЧЕН" } else { "НЕ ПРОПАТЧЕН" };
+                let st = if n_new > 0 && n_old == 0 {
+                    tr("ПРОПАТЧЕН", "PATCHED")
+                } else {
+                    tr("НЕ ПРОПАТЧЕН", "NOT PATCHED")
+                };
                 println!("      ineligible={n_old}  inexigible={n_new}  -> {st}");
             }
-            Err(e) => println!("      ошибка чтения: {e}"),
+            Err(e) => println!("      {}: {e}", tr("ошибка чтения", "read error")),
         }
     }
 
-    println!("\n=== IDE: JS-обработчик отказа ===");
+    println!(
+        "\n{}",
+        tr("=== IDE: JS-обработчик отказа ===", "=== IDE: JS auth-gate handler ===")
+    );
     let re = js_regex();
     for p in find_js_targets(extra) {
         println!("  {}", p.display());
         if !p.exists() {
-            println!("      нет файла");
+            println!("      {}", tr("нет файла", "not found"));
             continue;
         }
         match fs::read(&p) {
             Ok(d) => {
                 let patched = !re.is_match(&d) && count_subslice(&d, JS_PATCH_MARKER) > 0;
-                println!("      -> {}", if patched { "ПРОПАТЧЕН" } else { "НЕ ПРОПАТЧЕН" });
+                println!(
+                    "      -> {}",
+                    if patched { tr("ПРОПАТЧЕН", "PATCHED") } else { tr("НЕ ПРОПАТЧЕН", "NOT PATCHED") }
+                );
             }
-            Err(e) => println!("      ошибка чтения: {e}"),
+            Err(e) => println!("      {}: {e}", tr("ошибка чтения", "read error")),
         }
     }
 
-    println!("\n=== Сеть: DNS-подмена gate-хостов (системный резолвер) ===");
+    println!(
+        "\n{}",
+        tr(
+            "=== Сеть: DNS-подмена gate-хостов (системный резолвер) ===",
+            "=== Network: gate hosts DNS resolution (system resolver) ==="
+        )
+    );
     for &h in GATE_HOSTS.iter().chain(std::iter::once(&AUTH_HOST)) {
         let ips: Vec<String> = resolve_v4(h).into_iter().map(|ip| ip.to_string()).collect();
-        let line = if ips.is_empty() { "НЕ РАЗРЕШАЕТСЯ".into() } else { ips.join(", ") };
+        let line = if ips.is_empty() {
+            tr("НЕ РАЗРЕШАЕТСЯ", "UNRESOLVED").into()
+        } else {
+            ips.join(", ")
+        };
         println!("  {h}\n      {line}");
     }
     ExitCode::SUCCESS
 }
 
 fn cmd_apply(skip_node: bool, extra: &[PathBuf]) -> ExitCode {
-    println!("=== Бинари ===");
+    println!("{}", tr("=== Бинари ===", "=== Binaries ==="));
     for p in find_bin_targets(extra) {
         println!("  {}: {}", p.display(), patch_binary(&p));
     }
@@ -933,8 +1061,8 @@ fn cmd_apply(skip_node: bool, extra: &[PathBuf]) -> ExitCode {
     for p in find_js_targets(extra) {
         println!("  {}: {}", p.display(), patch_js(&p, skip_node));
     }
-    println!("\nБэкапы: {}", backup_dir().display());
-    println!("Перезапустите Antigravity / Antigravity IDE.");
+    println!("\n{}: {}", tr("Бэкапы", "Backups"), backup_dir().display());
+    println!("{}", tr("Перезапустите Antigravity / Antigravity IDE.", "Restart Antigravity / Antigravity IDE."));
     ExitCode::SUCCESS
 }
 
@@ -952,11 +1080,11 @@ fn cmd_verify() -> ExitCode {
     let mut ok = true;
     let mut daily_ip: Option<Ipv4Addr> = None;
     let cfg = tls_config();
-    println!("=== DNS-подмена + TLS ===");
+    println!("{}", tr("=== DNS-подмена + TLS ===", "=== DNS + TLS ==="));
     for &h in GATE_HOSTS.iter().chain(std::iter::once(&AUTH_HOST)) {
         let ips = resolve_v4(h);
         let Some(&ip) = ips.first() else {
-            println!("  {h}: НЕ РАЗРЕШАЕТСЯ");
+            println!("  {h}: {}", tr("НЕ РАЗРЕШАЕТСЯ", "UNRESOLVED"));
             ok = false;
             continue;
         };
@@ -964,60 +1092,98 @@ fn cmd_verify() -> ExitCode {
             daily_ip = Some(ip);
         }
         if ip.is_loopback() {
-            println!("  {h}\n      {ip}\n      ВНИМАНИЕ: локальный редирект (остатки AG Unlocker / NRPT / hosts)");
+            println!(
+                "  {h}\n      {ip}\n      {}",
+                tr(
+                    "ВНИМАНИЕ: локальный редирект (остатки AG Unlocker / NRPT / hosts)",
+                    "WARNING: loopback redirect (leftover proxy / NRPT / hosts entry)"
+                )
+            );
             ok = false;
             continue;
         }
         let info = cert_info(h, ip, cfg.clone());
-        println!("  {h}\n      {ip}\n      сертификат: {info}");
+        println!("  {h}\n      {ip}\n      {}: {info}", tr("сертификат", "certificate"));
         if !info.contains("Google") {
-            println!("      ВНИМАНИЕ: сертификат не Google");
+            println!("      {}", tr("ВНИМАНИЕ: сертификат не Google", "WARNING: non-Google certificate"));
             let lower = info.to_lowercase();
             if lower.contains("10060") || lower.contains("timed out") || lower.contains("timeout") {
-                println!("      ПОДСКАЗКА: таймаут TLS handshake — проверьте TUN/MTU (в Happ: Sing-box вместо Xray TUN) или DPI/корп. VPN");
+                println!(
+                    "      {}",
+                    tr(
+                        "ПОДСКАЗКА: таймаут TLS handshake — проверьте TUN/MTU (в Happ: Sing-box вместо Xray TUN) или DPI/корп. VPN",
+                        "HINT: TLS handshake timed out — check VPN TUN/MTU (in Happ: use Sing-box instead of Xray TUN) or DPI/firewall"
+                    )
+                );
             }
             ok = false;
         }
     }
 
-    println!("\n=== Внешний IP и геолокация Google ===");
+    println!(
+        "\n{}",
+        tr("=== Внешний IP и геолокация Google ===", "=== External IP & Google Geolocation ===")
+    );
     let cf4 = cf_trace(false, cfg.clone());
     let cf6 = cf_trace(true, cfg.clone());
     let loc4 = cf4.as_ref().map(|c| c.loc.as_str()).unwrap_or("");
     let loc6 = cf6.as_ref().map(|c| c.loc.as_str()).unwrap_or("");
     match &cf4 {
         Some(c) => println!("  IPv4 (Cloudflare): {}  loc={}  colo={}", c.ip, c.loc, c.colo),
-        None => println!("  IPv4 (Cloudflare): недоступен"),
+        None => println!("  IPv4 (Cloudflare): {}", tr("недоступен", "unavailable")),
     }
     match &cf6 {
         Some(c) => println!("  IPv6 (Cloudflare): {}  loc={}  colo={}", c.ip, c.loc, c.colo),
-        None => println!("  IPv6 (Cloudflare): нет / не используется"),
+        None => println!("  IPv6 (Cloudflare): {}", tr("нет / не используется", "none / not used")),
     }
 
     let g_country = google_geo_country(cfg.clone());
     match &g_country {
-        Some(c) => println!("  Геолокация Google: {c}"),
-        None => println!("  Геолокация Google: не удалось определить"),
+        Some(c) => println!("  {}: {c}", tr("Геолокация Google", "Google Geolocation")),
+        None => println!(
+            "  {}: {}",
+            tr("Геолокация Google", "Google Geolocation"),
+            tr("не удалось определить", "failed to detect")
+        ),
     }
 
     if let Some(ip) = daily_ip {
         if is_direct_google_ip(ip) && is_blocked_country(loc4) {
-            println!("  ВНИМАНИЕ: нет ни VPN, ни DNS-подмены — трафик идёт напрямую из {loc4}");
+            println!(
+                "  {} {loc4}",
+                tr(
+                    "ВНИМАНИЕ: нет ни VPN, ни DNS-подмены — трафик идёт напрямую из",
+                    "WARNING: neither VPN nor DNS proxy active — traffic goes directly from"
+                )
+            );
             ok = false;
         }
     }
     if !loc4.is_empty() && !is_blocked_country(loc4) && is_blocked_country(loc6) {
-        println!("  ВНИМАНИЕ: утечка IPv6 мимо VPN ({loc6})");
+        println!(
+            "  {} ({loc6})",
+            tr("ВНИМАНИЕ: утечка IPv6 мимо VPN", "WARNING: IPv6 leak outside VPN")
+        );
         ok = false;
     }
     if let Some(gc) = &g_country {
         if is_blocked_country(gc) && !loc4.is_empty() && !is_blocked_country(loc4) {
-            println!("  ВНИМАНИЕ: Google считает ваш VPN-сервер российским ({gc}) — смените сервер/локацию или используйте DNS-подмену");
+            println!(
+                "  {} ({gc}) {}",
+                tr("ВНИМАНИЕ: Google считает ваш VPN-сервер заблокированным регионом", "WARNING: Google classifies your VPN IP as a restricted region"),
+                tr("— смените сервер/локацию или используйте DNS-подмену", "— switch VPN server/location or use DNS proxy")
+            );
             ok = false;
         }
     }
 
-    println!("\n=== Ответ сервера (401 = запрос дошёл до Google) ===");
+    println!(
+        "\n{}",
+        tr(
+            "=== Ответ сервера (401 = запрос дошёл до Google) ===",
+            "=== Server response (401 = request reached Google) ==="
+        )
+    );
     let h = "daily-cloudcode-pa.googleapis.com";
     if let Some(ip) = daily_ip.filter(|ip| !ip.is_loopback()) {
         match probe_gate(h, ip, cfg) {
@@ -1025,17 +1191,21 @@ fn cmd_verify() -> ExitCode {
                 let preview: String = resp.chars().take(220).collect();
                 println!("  {h}: {preview}");
                 if !resp.contains("UNAUTHENTICATED") && !resp.contains("\"code\": 401") {
-                    println!("      ВНИМАНИЕ: не 401");
+                    println!("      {}", tr("ВНИМАНИЕ: не 401", "WARNING: expected 401"));
                     ok = false;
                 }
             }
             Err(e) => {
-                println!("  {h}: ошибка запроса: {e}");
+                println!("  {h}: {}: {e}", tr("ошибка запроса", "request error"));
                 ok = false;
             }
         }
     }
-    println!("\nИтог: {}", if ok { "ОК" } else { "есть проблемы" });
+    println!(
+        "\n{}: {}",
+        tr("Итог", "Summary"),
+        if ok { tr("ОК", "OK") } else { tr("есть проблемы", "issues detected") }
+    );
     if ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
 }
 
@@ -1055,7 +1225,7 @@ fn enable_utf8_console() {
 fn enable_utf8_console() {}
 
 fn open_url(url: &str) {
-    println!("Чат поддержки: {url}");
+    println!("{}: {url}", tr("Чат поддержки", "Support chat"));
     #[cfg(windows)]
     let res = Command::new("cmd").args(["/C", "start", "", url]).spawn();
     #[cfg(target_os = "macos")]
@@ -1063,7 +1233,11 @@ fn open_url(url: &str) {
     #[cfg(all(not(windows), not(target_os = "macos")))]
     let res = Command::new("xdg-open").arg(url).spawn();
     if let Err(e) = res {
-        println!("Не удалось открыть браузер автоматически ({e}). Скопируйте ссылку выше вручную.");
+        println!(
+            "{} ({e}). {}",
+            tr("Не удалось открыть браузер автоматически", "Failed to open browser automatically"),
+            tr("Скопируйте ссылку выше вручную.", "Copy the link above manually.")
+        );
     }
 }
 
@@ -1072,16 +1246,23 @@ fn run_menu() -> ExitCode {
     let mut line = String::new();
     loop {
         println!("\n=== ag-unblock ===");
-        println!("Чат поддержки: {SUPPORT_URL}");
-        println!("  1. Статус (файлы и DNS)");
-        println!("  2. Применить патч (apply)");
-        println!("  3. Применить патч без проверки Node.js (apply --no-node)");
-        println!("  4. Откатить патч (revert)");
-        println!("  5. Проверить сеть и сертификаты (verify)");
-        println!("  6. Открыть чат поддержки (Telegram)");
-        println!("  7. Добавить папку/файл вручную");
-        println!("  0. Выход");
-        print!("\nВыберите действие [0-7]: ");
+        println!("{}: {SUPPORT_URL}", tr("Чат поддержки", "Support chat"));
+        println!("  1. {}", tr("Статус (файлы и DNS)", "Status (files & DNS)"));
+        println!("  2. {}", tr("Применить патч (apply)", "Apply patch (apply)"));
+        println!(
+            "  3. {}",
+            tr(
+                "Применить патч без проверки Node.js (apply --no-node)",
+                "Apply patch without Node.js check (apply --no-node)"
+            )
+        );
+        println!("  4. {}", tr("Откатить патч (revert)", "Revert patch (revert)"));
+        println!("  5. {}", tr("Проверить сеть и сертификаты (verify)", "Verify network & certificates (verify)"));
+        println!("  6. {}", tr("Открыть чат поддержки (Telegram)", "Open support chat (Telegram)"));
+        println!("  7. {}", tr("Добавить папку/файл вручную", "Add custom folder/file path"));
+        println!("  8. {}", tr("Язык / Language: RU -> EN", "Language / Язык: EN -> RU"));
+        println!("  0. {}", tr("Выход", "Exit"));
+        print!("\n{} [0-8]: ", tr("Выберите действие", "Select an action"));
         let _ = io::stdout().flush();
 
         line.clear();
@@ -1100,21 +1281,25 @@ fn run_menu() -> ExitCode {
             "5" => { let _ = cmd_verify(); }
             "6" => { open_url(SUPPORT_URL); }
             "7" => {
-                print!("Введите путь к папке установки или файлу: ");
+                print!("{}: ", tr("Введите путь к папке установки или файлу", "Enter install folder or file path"));
                 let _ = io::stdout().flush();
                 let mut raw = String::new();
                 if stdin.read_line(&mut raw).is_ok() && !raw.trim().is_empty() {
                     println!("{}", save_custom_path(&raw));
                 }
             }
+            "8" => {
+                set_ru(!is_ru());
+                continue;
+            }
             "0" | "q" | "exit" => break,
             _ => {
-                println!("Неизвестный пункт. Введите цифру от 0 до 7.");
+                println!("{}", tr("Неизвестный пункт. Введите цифру от 0 до 8.", "Unknown option. Enter a digit from 0 to 8."));
                 continue;
             }
         }
 
-        print!("\nНажмите Enter, чтобы вернуться в меню...");
+        print!("\n{}", tr("Нажмите Enter, чтобы вернуться в меню...", "Press Enter to return to menu..."));
         let _ = io::stdout().flush();
         line.clear();
         if matches!(stdin.read_line(&mut line), Ok(0) | Err(_)) {
@@ -1140,7 +1325,8 @@ fn parse_extra_paths(args: &[String]) -> Vec<PathBuf> {
 
 fn main() -> ExitCode {
     enable_utf8_console();
-    let args: Vec<String> = env::args().skip(1).collect();
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let args = init_language(&raw_args);
     let extra = if args.len() > 1 { parse_extra_paths(&args[1..]) } else { Vec::new() };
     match args.first().map(String::as_str) {
         None => run_menu(),
@@ -1157,7 +1343,13 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         _ => {
-            eprintln!("Использование: ag-unblock [status | apply [--no-node] | revert | verify | add-path <путь> | support] [--path <путь>]");
+            eprintln!(
+                "{}",
+                tr(
+                    "Использование: ag-unblock [status | apply [--no-node] | revert | verify | add-path <путь> | support] [--path <путь>] [--lang ru|en]",
+                    "Usage: ag-unblock [status | apply [--no-node] | revert | verify | add-path <path> | support] [--path <path>] [--lang ru|en]"
+                )
+            );
             ExitCode::from(2)
         }
     }
