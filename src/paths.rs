@@ -1,0 +1,464 @@
+use std::collections::HashSet;
+use std::env;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use crate::i18n::tr;
+
+// --- SHA-1 (совместим с backup_key из Python-версии) -----------------------
+
+pub fn sha1_hex12(input: &[u8]) -> String {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let bit_len = (input.len() as u64) * 8;
+    let mut msg = input.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for (i, word) in chunk.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+                _ => (b ^ c ^ d, 0xCA62C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    format!("{:08x}{:08x}", h[0], h[1])[..12].to_string()
+}
+
+// --- пути и бэкапы ---------------------------------------------------------
+
+pub fn home_dir() -> PathBuf {
+    env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn backup_dir() -> PathBuf {
+    env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("backup")))
+        .unwrap_or_else(|| PathBuf::from("backup"))
+}
+
+fn backup_key(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    if cfg!(windows) {
+        sha1_hex12(s.to_lowercase().as_bytes())
+    } else {
+        sha1_hex12(s.as_bytes())
+    }
+}
+
+pub fn backup_path(p: &Path) -> PathBuf {
+    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("target");
+    backup_dir().join(format!("{name}.{}", backup_key(p)))
+}
+
+pub fn ensure_backup(p: &Path) -> io::Result<PathBuf> {
+    let dir = backup_dir();
+    fs::create_dir_all(&dir)?;
+    let dst = backup_path(p);
+    fs::copy(p, &dst)?;
+    Ok(dst)
+}
+
+fn paths_file() -> PathBuf {
+    env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("paths.txt")))
+        .unwrap_or_else(|| PathBuf::from("paths.txt"))
+}
+
+pub fn clean_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        return home_dir().join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+fn load_saved_paths() -> Vec<PathBuf> {
+    let Ok(text) = fs::read_to_string(paths_file()) else {
+        return Vec::new();
+    };
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(clean_path)
+        .collect()
+}
+
+pub fn expand_custom_path(p: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut bins = Vec::new();
+    let mut jss = Vec::new();
+    if p.is_file() {
+        let is_js = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("js"))
+            .unwrap_or(false);
+        if is_js {
+            jss.push(p.to_path_buf());
+        } else {
+            bins.push(p.to_path_buf());
+        }
+        return (bins, jss);
+    }
+    if p.is_dir() {
+        for sub in [
+            p.join("resources").join("bin"),
+            p.join("resources").join("app").join("extensions").join("antigravity").join("bin"),
+            p.join("Contents").join("Resources").join("bin"),
+            p.join("Contents")
+                .join("Resources")
+                .join("app")
+                .join("extensions")
+                .join("antigravity")
+                .join("bin"),
+            p.join("bin"),
+            p.to_path_buf(),
+        ] {
+            if let Ok(entries) = fs::read_dir(&sub) {
+                for entry in entries.flatten() {
+                    let fp = entry.path();
+                    if !fp.is_file() {
+                        continue;
+                    }
+                    let Some(name) = fp.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    let lower = name.to_lowercase();
+                    let skip_ext = lower.ends_with(".json")
+                        || lower.ends_with(".js")
+                        || lower.ends_with(".txt")
+                        || lower.ends_with(".tmp");
+                    if skip_ext {
+                        continue;
+                    }
+                    let is_target = if cfg!(windows) {
+                        (lower.starts_with("language_server") && lower.ends_with(".exe"))
+                            || lower == "agy.exe"
+                    } else {
+                        lower.starts_with("language_server") || lower == "agy"
+                    };
+                    if is_target {
+                        bins.push(fp);
+                    }
+                }
+            }
+        }
+        for main_js in [
+            p.join("resources").join("app").join("out").join("main.js"),
+            p.join("Contents").join("Resources").join("app").join("out").join("main.js"),
+        ] {
+            if main_js.is_file() {
+                jss.push(main_js);
+            }
+        }
+    }
+    (bins, jss)
+}
+
+pub fn save_custom_path(raw: &str) -> String {
+    let p = clean_path(raw);
+    if !p.exists() {
+        return format!("{}: {}", tr("путь не найден", "path not found"), p.display());
+    }
+    let (bins, jss) = expand_custom_path(&p);
+    let saved = load_saved_paths();
+    let key = if cfg!(windows) {
+        p.to_string_lossy().to_lowercase()
+    } else {
+        p.to_string_lossy().into_owned()
+    };
+    let exists = saved.iter().any(|x| {
+        let xk = if cfg!(windows) {
+            x.to_string_lossy().to_lowercase()
+        } else {
+            x.to_string_lossy().into_owned()
+        };
+        xk == key
+    });
+    if !exists {
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(paths_file()) {
+            let _ = writeln!(f, "{}", p.display());
+        }
+    }
+    format!(
+        "{}: {} ({}: {})",
+        tr("добавлено", "added"),
+        p.display(),
+        tr("найдено целей", "targets found"),
+        bins.len() + jss.len()
+    )
+}
+
+fn dedup_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for p in paths {
+        let key = if cfg!(windows) {
+            p.to_string_lossy().to_lowercase()
+        } else {
+            p.to_string_lossy().into_owned()
+        };
+        if seen.insert(key) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn targets_from_extra(extra: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut bins = Vec::new();
+    let mut jss = Vec::new();
+    for cp in extra {
+        let (cb, cj) = expand_custom_path(cp);
+        bins.extend(cb);
+        jss.extend(cj);
+    }
+    (dedup_paths(bins), dedup_paths(jss))
+}
+
+#[cfg(target_os = "macos")]
+pub fn find_bin_targets(extra: &[PathBuf]) -> Vec<PathBuf> {
+    if !extra.is_empty() {
+        return targets_from_extra(extra).0;
+    }
+    let home = home_dir();
+    let mut out = vec![
+        PathBuf::from("/Applications/Antigravity.app/Contents/Resources/bin/language_server"),
+        home.join("Applications/Antigravity.app/Contents/Resources/bin/language_server"),
+        home.join(".gemini/bin/agy"),
+        home.join(".local/bin/agy"),
+    ];
+    for app_root in [
+        PathBuf::from("/Applications/Antigravity IDE.app"),
+        home.join("Applications/Antigravity IDE.app"),
+    ] {
+        let ext_bin = app_root
+            .join("Contents")
+            .join("Resources")
+            .join("app")
+            .join("extensions")
+            .join("antigravity")
+            .join("bin");
+        if let Ok(entries) = fs::read_dir(&ext_bin) {
+            for entry in entries.flatten() {
+                let fp = entry.path();
+                if fp.is_file() {
+                    if let Some(name) = fp.file_name().and_then(|n| n.to_str()) {
+                        if name.starts_with("language_server") {
+                            out.push(fp);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for cp in load_saved_paths() {
+        let (cb, _) = expand_custom_path(&cp);
+        out.extend(cb);
+    }
+    dedup_paths(out)
+}
+
+#[cfg(target_os = "macos")]
+pub fn find_js_targets(extra: &[PathBuf]) -> Vec<PathBuf> {
+    if !extra.is_empty() {
+        return targets_from_extra(extra).1;
+    }
+    let home = home_dir();
+    let mut out = vec![
+        PathBuf::from("/Applications/Antigravity IDE.app/Contents/Resources/app/out/main.js"),
+        home.join("Applications/Antigravity IDE.app/Contents/Resources/app/out/main.js"),
+    ];
+    for cp in load_saved_paths() {
+        let (_, cj) = expand_custom_path(&cp);
+        out.extend(cj);
+    }
+    dedup_paths(out)
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub fn find_bin_targets(extra: &[PathBuf]) -> Vec<PathBuf> {
+    if !extra.is_empty() {
+        return targets_from_extra(extra).0;
+    }
+    let home = home_dir();
+    let mut out = vec![
+        PathBuf::from("/opt/antigravity-Linux/resources/bin/language_server"),
+        home.join(".gemini/bin/agy"),
+        home.join(".local/bin/agy"),
+    ];
+    for cp in load_saved_paths() {
+        let (cb, _) = expand_custom_path(&cp);
+        out.extend(cb);
+    }
+    dedup_paths(out)
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub fn find_js_targets(extra: &[PathBuf]) -> Vec<PathBuf> {
+    if !extra.is_empty() {
+        return targets_from_extra(extra).1;
+    }
+    let mut out = vec![PathBuf::from("/opt/antigravity-ide-Linux/resources/app/out/main.js")];
+    for cp in load_saved_paths() {
+        let (_, cj) = expand_custom_path(&cp);
+        out.extend(cj);
+    }
+    dedup_paths(out)
+}
+
+#[cfg(windows)]
+fn win_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for var in ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)", "APPDATA"] {
+        if let Some(val) = env::var_os(var) {
+            let base = PathBuf::from(val);
+            roots.push(base.join("Programs").join("Antigravity"));
+            roots.push(base.join("Programs").join("Antigravity IDE"));
+            roots.push(base.join("Antigravity"));
+            roots.push(base.join("Antigravity IDE"));
+        }
+    }
+    roots
+}
+
+#[cfg(windows)]
+pub fn find_bin_targets(extra: &[PathBuf]) -> Vec<PathBuf> {
+    if !extra.is_empty() {
+        return targets_from_extra(extra).0;
+    }
+    let home = home_dir();
+    let mut cands = vec![
+        home.join(".gemini").join("bin").join("agy.exe"),
+        home.join(".local").join("bin").join("agy.exe"),
+        home.join(".gemini").join("antigravity").join("bin").join("language_server.exe"),
+        home.join(".gemini").join("antigravity").join("bin").join("language_server_windows_x64.exe"),
+    ];
+    for root in win_roots() {
+        cands.push(root.join("agy.exe"));
+        for sub in [
+            root.join("resources").join("bin"),
+            root.join("resources").join("app").join("extensions").join("antigravity").join("bin"),
+        ] {
+            if let Ok(entries) = fs::read_dir(&sub) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                        let lower = name.to_lowercase();
+                        if lower.starts_with("language_server") && lower.ends_with(".exe") {
+                            cands.push(p);
+                        }
+                    }
+                }
+            } else {
+                cands.push(sub.join("language_server_windows_x64.exe"));
+            }
+        }
+    }
+    if let Some(paths) = env::var_os("PATH") {
+        for dir in env::split_paths(&paths) {
+            let p = dir.join("agy.exe");
+            if p.is_file() {
+                cands.push(p);
+            }
+        }
+    }
+    for cp in load_saved_paths() {
+        let (cb, _) = expand_custom_path(&cp);
+        cands.extend(cb);
+    }
+    let unique = dedup_paths(cands);
+    let existing: Vec<PathBuf> = unique.iter().filter(|p| p.is_file()).cloned().collect();
+    if existing.is_empty() { unique.into_iter().take(4).collect() } else { existing }
+}
+
+#[cfg(windows)]
+pub fn find_js_targets(extra: &[PathBuf]) -> Vec<PathBuf> {
+    if !extra.is_empty() {
+        return targets_from_extra(extra).1;
+    }
+    let mut cands: Vec<PathBuf> = win_roots()
+        .into_iter()
+        .map(|r| r.join("resources").join("app").join("out").join("main.js"))
+        .collect();
+    for cp in load_saved_paths() {
+        let (_, cj) = expand_custom_path(&cp);
+        cands.extend(cj);
+    }
+    let unique = dedup_paths(cands);
+    let existing: Vec<PathBuf> = unique.iter().filter(|p| p.is_file()).cloned().collect();
+    if existing.is_empty() { unique.into_iter().take(2).collect() } else { existing }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha1_matches_standard_vector() {
+        // SHA-1("abc") = a9993e364706816aba3e25717850c26c9cd0d89d
+        assert_eq!(sha1_hex12(b"abc"), "a9993e364706");
+        // SHA-1("") = da39a3ee5e6b4b0d3255bfef95601890afd80709
+        assert_eq!(sha1_hex12(b""), "da39a3ee5e6b");
+    }
+
+    #[test]
+    fn clean_path_strips_quotes() {
+        assert_eq!(clean_path("  \"/opt/antigravity\"  "), PathBuf::from("/opt/antigravity"));
+        assert_eq!(clean_path("'/tmp/test'"), PathBuf::from("/tmp/test"));
+    }
+
+    #[test]
+    fn explicit_path_scopes_targets_only_to_extra() {
+        let dir = env::temp_dir().join("ag_unblock_test_scope");
+        let _ = fs::create_dir_all(&dir);
+        let bin = dir.join("agy");
+        let js = dir.join("main.js");
+        fs::write(&bin, b"dummy").unwrap();
+        fs::write(&js, b"dummy").unwrap();
+
+        let bins = find_bin_targets(&[bin.clone()]);
+        assert_eq!(bins, vec![bin]);
+        assert!(find_js_targets(&[dir.join("agy")]).is_empty());
+
+        let jss = find_js_targets(&[js.clone()]);
+        assert_eq!(jss, vec![js]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

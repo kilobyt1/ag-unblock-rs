@@ -76,4 +76,4 @@ cargo build --release
 ## Support & License
 
 - Support chat (Telegram): https://t.me/+_jsj3pvTqwc4Yzg6
-- Licensed under the [MIT License](LICENSE).
+- Licensed under the [GNU GPL v3.0](LICENSE).

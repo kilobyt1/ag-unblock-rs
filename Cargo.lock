@@ -4,8 +4,9 @@ version = 4
 
 [[package]]
 name = "ag-unblock"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
+ "memchr",
  "regex",
  "rustls",
  "rustls-pki-types",
