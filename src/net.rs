@@ -1,3 +1,4 @@
+use std::fmt::Write as FmtWrite;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::process::ExitCode;
@@ -252,15 +253,16 @@ fn is_timeout_like(msg: &str) -> bool {
         || lower.contains("temporarily unavailable")
 }
 
-pub fn cmd_verify() -> ExitCode {
+pub fn run_verify_output() -> (bool, String) {
+    let mut out = String::new();
     let mut ok = true;
     let mut daily_ip: Option<Ipv4Addr> = None;
     let cfg = tls_config();
-    println!("{}", tr("=== DNS-подмена + TLS ===", "=== DNS + TLS ==="));
+    let _ = writeln!(out, "{}", tr("=== DNS-подмена + TLS ===", "=== DNS + TLS ==="));
     for &h in GATE_HOSTS.iter().chain(std::iter::once(&AUTH_HOST)) {
         let ips = resolve_v4(h);
         let Some(&ip) = ips.first() else {
-            println!("  {h}: {}", tr("НЕ РАЗРЕШАЕТСЯ", "UNRESOLVED"));
+            let _ = writeln!(out, "  {h}: {}", tr("НЕ РАЗРЕШАЕТСЯ", "UNRESOLVED"));
             ok = false;
             continue;
         };
@@ -268,7 +270,8 @@ pub fn cmd_verify() -> ExitCode {
             daily_ip = Some(ip);
         }
         if ip.is_loopback() {
-            println!(
+            let _ = writeln!(
+                out,
                 "  {h}\n      {ip}\n      {}",
                 tr(
                     "ВНИМАНИЕ: локальный редирект (остатки AG Unlocker / NRPT / hosts)",
@@ -279,11 +282,12 @@ pub fn cmd_verify() -> ExitCode {
             continue;
         }
         let info = cert_info(h, ip, cfg.clone());
-        println!("  {h}\n      {ip}\n      {}: {info}", tr("сертификат", "certificate"));
+        let _ = writeln!(out, "  {h}\n      {ip}\n      {}: {info}", tr("сертификат", "certificate"));
         if !info.contains("Google") {
-            println!("      {}", tr("ВНИМАНИЕ: сертификат не Google", "WARNING: non-Google certificate"));
+            let _ = writeln!(out, "      {}", tr("ВНИМАНИЕ: сертификат не Google", "WARNING: non-Google certificate"));
             if is_timeout_like(&info) {
-                println!(
+                let _ = writeln!(
+                    out,
                     "      {}",
                     tr(
                         "ПОДСКАЗКА: таймаут TLS handshake — проверьте TUN/MTU (в Happ: Sing-box вместо Xray TUN), WARP endpoint (не DME) или DPI/файрвол",
@@ -295,7 +299,8 @@ pub fn cmd_verify() -> ExitCode {
         }
     }
 
-    println!(
+    let _ = writeln!(
+        out,
         "\n{}",
         tr("=== Внешний IP и геолокация Google ===", "=== External IP & Google Geolocation ===")
     );
@@ -305,26 +310,30 @@ pub fn cmd_verify() -> ExitCode {
     let loc6 = cf6.as_ref().map(|c| c.loc.as_str()).unwrap_or("");
     let colo4 = cf4.as_ref().map(|c| c.colo.as_str()).unwrap_or("");
     match &cf4 {
-        Some(c) => println!("  IPv4 (Cloudflare): {}  loc={}  colo={}", c.ip, c.loc, c.colo),
-        None => println!("  IPv4 (Cloudflare): {}", tr("недоступен", "unavailable")),
+        Some(c) => { let _ = writeln!(out, "  IPv4 (Cloudflare): {}  loc={}  colo={}", c.ip, c.loc, c.colo); }
+        None => { let _ = writeln!(out, "  IPv4 (Cloudflare): {}", tr("недоступен", "unavailable")); }
     }
     match &cf6 {
-        Some(c) => println!("  IPv6 (Cloudflare): {}  loc={}  colo={}", c.ip, c.loc, c.colo),
-        None => println!("  IPv6 (Cloudflare): {}", tr("нет / не используется", "none / not used")),
+        Some(c) => { let _ = writeln!(out, "  IPv6 (Cloudflare): {}  loc={}  colo={}", c.ip, c.loc, c.colo); }
+        None => { let _ = writeln!(out, "  IPv6 (Cloudflare): {}", tr("нет / не используется", "none / not used")); }
     }
 
     let g_country = google_geo_country(cfg.clone());
     match &g_country {
-        Some(c) => println!("  {}: {c}", tr("Геолокация Google", "Google Geolocation")),
-        None => println!(
-            "  {}: {}",
-            tr("Геолокация Google", "Google Geolocation"),
-            tr("не удалось определить", "failed to detect")
-        ),
+        Some(c) => { let _ = writeln!(out, "  {}: {c}", tr("Геолокация Google", "Google Geolocation")); }
+        None => {
+            let _ = writeln!(
+                out,
+                "  {}: {}",
+                tr("Геолокация Google", "Google Geolocation"),
+                tr("не удалось определить", "failed to detect")
+            );
+        }
     }
 
     if colo4.eq_ignore_ascii_case("DME") {
-        println!(
+        let _ = writeln!(
+            out,
             "  {}",
             tr(
                 "ПОДСКАЗКА: Cloudflare WARP подключён к московскому узлу (colo=DME) — там часто режется трафик/прокси, смените Endpoint на зарубежный (AMS/ARN/WAW/FRA)",
@@ -335,7 +344,8 @@ pub fn cmd_verify() -> ExitCode {
 
     if let Some(ip) = daily_ip {
         if is_direct_google_ip(ip) && is_blocked_country(loc4) {
-            println!(
+            let _ = writeln!(
+                out,
                 "  {} {loc4}",
                 tr(
                     "ВНИМАНИЕ: нет ни VPN, ни DNS-подмены — трафик идёт напрямую из",
@@ -346,7 +356,8 @@ pub fn cmd_verify() -> ExitCode {
         }
     }
     if !loc4.is_empty() && !is_blocked_country(loc4) && is_blocked_country(loc6) {
-        println!(
+        let _ = writeln!(
+            out,
             "  {} ({loc6})",
             tr("ВНИМАНИЕ: утечка IPv6 мимо VPN", "WARNING: IPv6 leak outside VPN")
         );
@@ -354,7 +365,8 @@ pub fn cmd_verify() -> ExitCode {
     }
     if let Some(gc) = &g_country {
         if is_blocked_country(gc) && !loc4.is_empty() && !is_blocked_country(loc4) {
-            println!(
+            let _ = writeln!(
+                out,
                 "  {} ({gc}) {}",
                 tr(
                     "ВНИМАНИЕ: Google считает ваш VPN-сервер заблокированным регионом",
@@ -369,7 +381,8 @@ pub fn cmd_verify() -> ExitCode {
         }
     }
 
-    println!(
+    let _ = writeln!(
+        out,
         "\n{}",
         tr(
             "=== Ответ сервера (401 = запрос дошёл до Google) ===",
@@ -381,23 +394,30 @@ pub fn cmd_verify() -> ExitCode {
         match probe_gate(h, ip, cfg) {
             Ok(resp) => {
                 let preview: String = resp.chars().take(220).collect();
-                println!("  {h}: {preview}");
+                let _ = writeln!(out, "  {h}: {preview}");
                 if !resp.contains("UNAUTHENTICATED") && !resp.contains("\"code\": 401") {
-                    println!("      {}", tr("ВНИМАНИЕ: не 401", "WARNING: expected 401"));
+                    let _ = writeln!(out, "      {}", tr("ВНИМАНИЕ: не 401", "WARNING: expected 401"));
                     ok = false;
                 }
             }
             Err(e) => {
-                println!("  {h}: {}: {e}", tr("ошибка запроса", "request error"));
+                let _ = writeln!(out, "  {h}: {}: {e}", tr("ошибка запроса", "request error"));
                 ok = false;
             }
         }
     }
-    println!(
+    let _ = writeln!(
+        out,
         "\n{}: {}",
         tr("Итог", "Summary"),
         if ok { tr("ОК", "OK") } else { tr("есть проблемы", "issues detected") }
     );
+    (ok, out)
+}
+
+pub fn cmd_verify() -> ExitCode {
+    let (ok, out) = run_verify_output();
+    print!("{out}");
     if ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
 }
 

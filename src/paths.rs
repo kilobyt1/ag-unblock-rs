@@ -312,6 +312,27 @@ pub fn find_js_targets(extra: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 #[cfg(all(not(windows), not(target_os = "macos")))]
+fn linux_scan_antigravity_roots(base_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for base in base_dirs {
+        if let Ok(entries) = fs::read_dir(base) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    if name.to_lowercase().contains("antigravity") {
+                        roots.push(p);
+                    }
+                }
+            }
+        }
+    }
+    roots
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn find_bin_targets(extra: &[PathBuf]) -> Vec<PathBuf> {
     if !extra.is_empty() {
         return targets_from_extra(extra).0;
@@ -322,11 +343,22 @@ pub fn find_bin_targets(extra: &[PathBuf]) -> Vec<PathBuf> {
         home.join(".gemini/bin/agy"),
         home.join(".local/bin/agy"),
     ];
+    let scan_bases = [
+        PathBuf::from("/opt"),
+        home.join(".local/opt"),
+        home.join(".local/share"),
+    ];
+    for root in linux_scan_antigravity_roots(&scan_bases) {
+        let (cb, _) = expand_custom_path(&root);
+        out.extend(cb);
+    }
     for cp in load_saved_paths() {
         let (cb, _) = expand_custom_path(&cp);
         out.extend(cb);
     }
-    dedup_paths(out)
+    let unique = dedup_paths(out);
+    let existing: Vec<PathBuf> = unique.iter().filter(|p| p.is_file()).cloned().collect();
+    if existing.is_empty() { unique } else { existing }
 }
 
 #[cfg(all(not(windows), not(target_os = "macos")))]
@@ -334,12 +366,24 @@ pub fn find_js_targets(extra: &[PathBuf]) -> Vec<PathBuf> {
     if !extra.is_empty() {
         return targets_from_extra(extra).1;
     }
+    let home = home_dir();
     let mut out = vec![PathBuf::from("/opt/antigravity-ide-Linux/resources/app/out/main.js")];
+    let scan_bases = [
+        PathBuf::from("/opt"),
+        home.join(".local/opt"),
+        home.join(".local/share"),
+    ];
+    for root in linux_scan_antigravity_roots(&scan_bases) {
+        let (_, cj) = expand_custom_path(&root);
+        out.extend(cj);
+    }
     for cp in load_saved_paths() {
         let (_, cj) = expand_custom_path(&cp);
         out.extend(cj);
     }
-    dedup_paths(out)
+    let unique = dedup_paths(out);
+    let existing: Vec<PathBuf> = unique.iter().filter(|p| p.is_file()).cloned().collect();
+    if existing.is_empty() { unique } else { existing }
 }
 
 #[cfg(windows)]
@@ -460,5 +504,22 @@ mod tests {
         assert_eq!(jss, vec![js]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    #[test]
+    fn linux_scan_finds_local_opt_antigravity() {
+        let base = env::temp_dir().join("ag_unblock_test_local_opt");
+        let app = base.join("Antigravity-x64").join("resources").join("bin");
+        let _ = fs::create_dir_all(&app);
+        let ls = app.join("language_server");
+        fs::write(&ls, b"dummy").unwrap();
+
+        let roots = linux_scan_antigravity_roots(&[base.clone()]);
+        assert_eq!(roots.len(), 1);
+        let (bins, _) = expand_custom_path(&roots[0]);
+        assert_eq!(bins, vec![ls]);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

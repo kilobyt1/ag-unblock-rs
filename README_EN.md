@@ -28,7 +28,7 @@ Prebuilt binaries for Windows, Linux, and macOS are available in [Releases](../.
 
 ## Usage
 
-Run without arguments (or double-click `ag-unblock-windows-x64.exe` on Windows) to open the interactive menu:
+Run without arguments (or double-click) to open the **native GUI** (`egui`). On headless systems (e.g. SSH), it automatically falls back to the interactive console menu (also available via `ag-unblock --cli`):
 
 ```text
 === ag-unblock ===

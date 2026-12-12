@@ -1,0 +1,387 @@
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+
+use eframe::egui;
+
+use crate::i18n::{is_ru, set_ru, tr};
+use crate::net::run_verify_output;
+use crate::paths::save_custom_path;
+use crate::{open_url, run_apply_output, run_revert_output, run_status_output, SUPPORT_URL};
+
+const REPO_URL: &str = "https://github.com/kilobyt1/ag-unblock-rs";
+const VIDEO_URL: &str = "https://youtu.be/8Q700iW13E8";
+
+struct TaskResult {
+    title: String,
+    body: String,
+    ok: Option<bool>,
+}
+
+struct AgUnblockApp {
+    output: String,
+    last_title: String,
+    last_ok: Option<bool>,
+    custom_path: String,
+    show_about: bool,
+    rx: Option<Receiver<TaskResult>>,
+    busy_label: String,
+}
+
+impl AgUnblockApp {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        let mut style = (*cc.egui_ctx.style()).clone();
+        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        style.spacing.button_padding = egui::vec2(12.0, 6.0);
+        cc.egui_ctx.set_style(style);
+
+        let mut app = Self {
+            output: String::new(),
+            last_title: String::new(),
+            last_ok: None,
+            custom_path: String::new(),
+            show_about: false,
+            rx: None,
+            busy_label: String::new(),
+        };
+        app.start_task(
+            tr("Статус", "Status").to_string(),
+            cc.egui_ctx.clone(),
+            || (None, run_status_output(&[])),
+        );
+        app
+    }
+
+    fn is_busy(&self) -> bool {
+        self.rx.is_some()
+    }
+
+    fn start_task<F>(&mut self, title: String, ctx: egui::Context, job: F)
+    where
+        F: FnOnce() -> (Option<bool>, String) + Send + 'static,
+    {
+        if self.is_busy() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.busy_label = title.clone();
+        self.rx = Some(rx);
+        thread::spawn(move || {
+            let (ok, body) = job();
+            let _ = tx.send(TaskResult { title, body, ok });
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_task(&mut self) {
+        if let Some(rx) = &self.rx {
+            if let Ok(res) = rx.try_recv() {
+                self.last_title = res.title;
+                self.output = res.body;
+                self.last_ok = res.ok;
+                self.busy_label.clear();
+                self.rx = None;
+            }
+        }
+    }
+
+    fn action_button(ui: &mut egui::Ui, label: &str, fill: Option<egui::Color32>, hint: &str) -> egui::Response {
+        let mut text = egui::RichText::new(label).size(14.5);
+        if fill.is_some() {
+            text = text.strong().color(egui::Color32::WHITE);
+        }
+        let mut btn = egui::Button::new(text).min_size(egui::vec2(0.0, 34.0));
+        if let Some(c) = fill {
+            btn = btn.fill(c);
+        }
+        ui.add(btn).on_hover_text(hint)
+    }
+
+    fn draw_about_window(&mut self, ctx: &egui::Context) {
+        if !self.show_about {
+            return;
+        }
+        let mut open = self.show_about;
+        egui::Window::new(tr("О программе", "About"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .fixed_size([440.0, 260.0])
+            .show(ctx, |ui| {
+                ui.add_space(4.0);
+                ui.heading(format!("ag-unblock v{}", env!("CARGO_PKG_VERSION")));
+                ui.add_space(6.0);
+                ui.label(tr(
+                    "Кроссплатформенная утилита для снятия клиентской региональной блокировки Google Antigravity (Desktop 2.0, IDE, CLI) и проверки сети (DNS / TLS / GeoIP).",
+                    "Cross-platform utility to remove client-side regional gates in Google Antigravity (Desktop 2.0, IDE, CLI) and verify DNS / TLS / GeoIP.",
+                ));
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(tr(
+                        "Без локального прокси, фоновых служб и изменения системного DNS.",
+                        "No local proxy, no background services, no system DNS modifications.",
+                    ))
+                    .weak(),
+                );
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.label(format!("{}: kilobyt1", tr("Автор", "Author")));
+                ui.label(format!("{}: GNU GPL v3.0", tr("Лицензия", "License")));
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("GitHub").clicked() {
+                        open_url(REPO_URL);
+                    }
+                    if ui.button(tr("Видеоинструкция (YouTube)", "Video guide (YouTube)")).clicked() {
+                        open_url(VIDEO_URL);
+                    }
+                    if ui.button(tr("Чат поддержки (Telegram)", "Support chat (Telegram)")).clicked() {
+                        open_url(SUPPORT_URL);
+                    }
+                });
+            });
+        self.show_about = open;
+    }
+}
+
+impl eframe::App for AgUnblockApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_task();
+
+        egui::TopBottomPanel::top("header").show(ctx, |ui| {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.heading(format!("ag-unblock v{}", env!("CARGO_PKG_VERSION")));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let lang_btn = if is_ru() { "EN" } else { "RU" };
+                    if ui
+                        .button(lang_btn)
+                        .on_hover_text(tr("Переключить язык на английский", "Switch language to Russian"))
+                        .clicked()
+                    {
+                        set_ru(!is_ru());
+                    }
+                    if ui.button(tr("О программе", "About")).clicked() {
+                        self.show_about = !self.show_about;
+                    }
+                    if ui.button(tr("Чат поддержки (Telegram)", "Support chat (Telegram)")).clicked() {
+                        open_url(SUPPORT_URL);
+                    }
+                });
+            });
+            ui.add_space(4.0);
+        });
+
+        egui::TopBottomPanel::bottom("footer").show(ctx, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if self.is_busy() {
+                    ui.spinner();
+                    ui.label(format!("{}: {}...", tr("Выполняется", "Running"), self.busy_label));
+                } else if !self.last_title.is_empty() {
+                    let badge = match self.last_ok {
+                        Some(true) => egui::RichText::new(tr("ОК", "OK")).color(egui::Color32::from_rgb(80, 220, 120)),
+                        Some(false) => {
+                            egui::RichText::new(tr("Есть проблемы", "Issues detected"))
+                                .color(egui::Color32::from_rgb(245, 165, 65))
+                        }
+                        None => egui::RichText::new(tr("Готово", "Done")).color(egui::Color32::LIGHT_GRAY),
+                    };
+                    ui.label(format!("{}:", self.last_title));
+                    ui.label(badge);
+                } else {
+                    ui.label(tr("Готов к работе", "Ready"));
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(tr("Копировать лог", "Copy log")).clicked() {
+                        ui.output_mut(|o| o.copied_text = self.output.clone());
+                    }
+                    if ui.button(tr("Очистить", "Clear")).clicked() {
+                        self.output.clear();
+                        self.last_title.clear();
+                        self.last_ok = None;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+        });
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let busy = self.is_busy();
+            let mut hovered_hint: Option<&str> = None;
+
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let h_apply = tr(
+                        "Пропатчить бинари (language_server, agy) и IDE main.js с проверкой Node.js и сохранением бэкапов",
+                        "Patch binaries (language_server, agy) and IDE main.js with Node.js syntax check and automatic backups",
+                    );
+                    let r = Self::action_button(
+                        ui,
+                        tr("Применить патч", "Apply patch"),
+                        Some(egui::Color32::from_rgb(38, 125, 72)),
+                        h_apply,
+                    );
+                    if r.hovered() {
+                        hovered_hint = Some(h_apply);
+                    }
+                    if r.clicked() {
+                        self.start_task(
+                            tr("Применить патч", "Apply patch").to_string(),
+                            ctx.clone(),
+                            || (None, run_apply_output(false, &[])),
+                        );
+                    }
+
+                    let h_nonode = tr(
+                        "Применить патч без проверки синтаксиса main.js через Node.js (если Node.js не установлен)",
+                        "Apply patch without Node.js syntax check for main.js (use when Node.js is not installed)",
+                    );
+                    let r = Self::action_button(
+                        ui,
+                        tr("Применить (--no-node)", "Apply (--no-node)"),
+                        None,
+                        h_nonode,
+                    );
+                    if r.hovered() {
+                        hovered_hint = Some(h_nonode);
+                    }
+                    if r.clicked() {
+                        self.start_task(
+                            tr("Применить (--no-node)", "Apply (--no-node)").to_string(),
+                            ctx.clone(),
+                            || (None, run_apply_output(true, &[])),
+                        );
+                    }
+
+                    let h_status = tr(
+                        "Показать найденные файлы Antigravity, статус патча и текущие DNS-записи",
+                        "Show detected Antigravity files, patch status, and current DNS records",
+                    );
+                    let r = Self::action_button(ui, tr("Статус", "Status"), None, h_status);
+                    if r.hovered() {
+                        hovered_hint = Some(h_status);
+                    }
+                    if r.clicked() {
+                        self.start_task(
+                            tr("Статус", "Status").to_string(),
+                            ctx.clone(),
+                            || (None, run_status_output(&[])),
+                        );
+                    }
+
+                    let h_revert = tr(
+                        "Откатить все изменения и восстановить оригинальные файлы из папки backup/",
+                        "Revert all changes and restore original files from backup/",
+                    );
+                    let r = Self::action_button(ui, tr("Откатить", "Revert"), None, h_revert);
+                    if r.hovered() {
+                        hovered_hint = Some(h_revert);
+                    }
+                    if r.clicked() {
+                        self.start_task(
+                            tr("Откатить", "Revert").to_string(),
+                            ctx.clone(),
+                            || (None, run_revert_output(&[])),
+                        );
+                    }
+
+                    let h_verify = tr(
+                        "Проверить DNS, TLS-сертификаты Google, IPv4/IPv6, геолокацию Google и ответ API (401)",
+                        "Check DNS, Google TLS certificates, IPv4/IPv6, Google Geolocation, and API 401 probe",
+                    );
+                    let r = Self::action_button(
+                        ui,
+                        tr("Проверить сеть (verify)", "Verify network"),
+                        None,
+                        h_verify,
+                    );
+                    if r.hovered() {
+                        hovered_hint = Some(h_verify);
+                    }
+                    if r.clicked() {
+                        self.start_task(
+                            tr("Проверка сети", "Network verify").to_string(),
+                            ctx.clone(),
+                            || {
+                                let (ok, txt) = run_verify_output();
+                                (Some(ok), txt)
+                            },
+                        );
+                    }
+                });
+
+                let hint_text = hovered_hint.unwrap_or_else(|| {
+                    tr(
+                        "Наведите на кнопку для описания. Перед патчем закройте Antigravity / IDE.",
+                        "Hover over a button to see its description. Close Antigravity / IDE before patching.",
+                    )
+                });
+                ui.label(egui::RichText::new(hint_text).small().weak());
+
+                ui.add_space(4.0);
+
+                ui.horizontal(|ui| {
+                    ui.label(tr("Свой путь:", "Custom path:"));
+                    let edit = egui::TextEdit::singleline(&mut self.custom_path)
+                        .hint_text(tr(
+                            "/путь/к/папке Antigravity или файлу",
+                            "/path/to/Antigravity folder or file",
+                        ))
+                        .desired_width(ui.available_width() - 140.0);
+                    let resp = ui.add(edit);
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let add_btn = ui
+                        .add(egui::Button::new(tr("Добавить", "Add")).min_size(egui::vec2(0.0, 28.0)))
+                        .on_hover_text(tr(
+                            "Сохранить нестандартный путь установки в paths.txt",
+                            "Save a custom installation path to paths.txt",
+                        ));
+                    if (add_btn.clicked() || enter) && !self.custom_path.trim().is_empty() {
+                        let raw = self.custom_path.trim().to_string();
+                        let res = save_custom_path(&raw);
+                        self.output = res;
+                        self.last_title = tr("Добавление пути", "Add path").to_string();
+                        self.last_ok = None;
+                        self.custom_path.clear();
+                    }
+                });
+            });
+
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(4.0);
+
+            egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                let mut text = self.output.as_str();
+                ui.add(
+                    egui::TextEdit::multiline(&mut text)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(f32::INFINITY)
+                        .frame(false),
+                );
+            });
+        });
+
+        self.draw_about_window(ctx);
+    }
+}
+
+pub fn run_gui() -> Result<(), String> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([820.0, 580.0])
+            .with_min_inner_size([580.0, 400.0])
+            .with_title(format!("ag-unblock v{}", env!("CARGO_PKG_VERSION"))),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "ag-unblock",
+        options,
+        Box::new(|cc| Ok(Box::new(AgUnblockApp::new(cc)))),
+    )
+    .map_err(|e| e.to_string())
+}

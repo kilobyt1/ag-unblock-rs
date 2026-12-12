@@ -1,9 +1,11 @@
+mod gui;
 mod i18n;
 mod net;
 mod patcher;
 mod paths;
 
 use std::env;
+use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -14,10 +16,12 @@ use net::{cmd_verify, resolve_v4, AUTH_HOST, GATE_HOSTS};
 use patcher::{count_subslice, js_regex, patch_binary, patch_js, revert_file, JS_PATCH_MARKER, NEW, OLD};
 use paths::{backup_dir, clean_path, find_bin_targets, find_js_targets, save_custom_path};
 
-const SUPPORT_URL: &str = "https://t.me/+_jsj3pvTqwc4Yzg6";
+pub const SUPPORT_URL: &str = "https://t.me/+_jsj3pvTqwc4Yzg6";
 
-fn cmd_status(extra: &[PathBuf]) -> ExitCode {
-    println!(
+pub fn run_status_output(extra: &[PathBuf]) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
         "{}",
         tr(
             "=== Клиентский гейт: патч ineligible -> inexigible ===",
@@ -25,9 +29,9 @@ fn cmd_status(extra: &[PathBuf]) -> ExitCode {
         )
     );
     for p in find_bin_targets(extra) {
-        println!("  {}", p.display());
+        let _ = writeln!(out, "  {}", p.display());
         if !p.exists() {
-            println!("      {}", tr("нет файла", "not found"));
+            let _ = writeln!(out, "      {}", tr("нет файла", "not found"));
             continue;
         }
         match fs::read(&p) {
@@ -39,36 +43,43 @@ fn cmd_status(extra: &[PathBuf]) -> ExitCode {
                 } else {
                     tr("НЕ ПРОПАТЧЕН", "NOT PATCHED")
                 };
-                println!("      ineligible={n_old}  inexigible={n_new}  -> {st}");
+                let _ = writeln!(out, "      ineligible={n_old}  inexigible={n_new}  -> {st}");
             }
-            Err(e) => println!("      {}: {e}", tr("ошибка чтения", "read error")),
+            Err(e) => {
+                let _ = writeln!(out, "      {}: {e}", tr("ошибка чтения", "read error"));
+            }
         }
     }
 
-    println!(
+    let _ = writeln!(
+        out,
         "\n{}",
         tr("=== IDE: JS-обработчик отказа ===", "=== IDE: JS auth-gate handler ===")
     );
     let re = js_regex();
     for p in find_js_targets(extra) {
-        println!("  {}", p.display());
+        let _ = writeln!(out, "  {}", p.display());
         if !p.exists() {
-            println!("      {}", tr("нет файла", "not found"));
+            let _ = writeln!(out, "      {}", tr("нет файла", "not found"));
             continue;
         }
         match fs::read(&p) {
             Ok(d) => {
                 let patched = !re.is_match(&d) && count_subslice(&d, JS_PATCH_MARKER) > 0;
-                println!(
+                let _ = writeln!(
+                    out,
                     "      -> {}",
                     if patched { tr("ПРОПАТЧЕН", "PATCHED") } else { tr("НЕ ПРОПАТЧЕН", "NOT PATCHED") }
                 );
             }
-            Err(e) => println!("      {}: {e}", tr("ошибка чтения", "read error")),
+            Err(e) => {
+                let _ = writeln!(out, "      {}: {e}", tr("ошибка чтения", "read error"));
+            }
         }
     }
 
-    println!(
+    let _ = writeln!(
+        out,
         "\n{}",
         tr(
             "=== Сеть: DNS-подмена gate-хостов (системный резолвер) ===",
@@ -82,32 +93,53 @@ fn cmd_status(extra: &[PathBuf]) -> ExitCode {
         } else {
             ips.join(", ")
         };
-        println!("  {h}\n      {line}");
+        let _ = writeln!(out, "  {h}\n      {line}");
     }
+    out
+}
+
+pub fn run_apply_output(skip_node: bool, extra: &[PathBuf]) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "{}", tr("=== Бинари ===", "=== Binaries ==="));
+    for p in find_bin_targets(extra) {
+        let _ = writeln!(out, "  {}: {}", p.display(), patch_binary(&p));
+    }
+    let _ = writeln!(out, "\n=== IDE JS ===");
+    for p in find_js_targets(extra) {
+        let _ = writeln!(out, "  {}: {}", p.display(), patch_js(&p, skip_node));
+    }
+    let _ = writeln!(out, "\n{}: {}", tr("Бэкапы", "Backups"), backup_dir().display());
+    let _ = writeln!(
+        out,
+        "{}",
+        tr("Перезапустите Antigravity / Antigravity IDE.", "Restart Antigravity / Antigravity IDE.")
+    );
+    out
+}
+
+pub fn run_revert_output(extra: &[PathBuf]) -> String {
+    let mut out = String::new();
+    for p in find_bin_targets(extra) {
+        let _ = writeln!(out, "  {}: {}", p.display(), revert_file(&p, "Antigravity / agy"));
+    }
+    for p in find_js_targets(extra) {
+        let _ = writeln!(out, "  {}: {}", p.display(), revert_file(&p, "Antigravity IDE"));
+    }
+    out
+}
+
+fn cmd_status(extra: &[PathBuf]) -> ExitCode {
+    print!("{}", run_status_output(extra));
     ExitCode::SUCCESS
 }
 
 fn cmd_apply(skip_node: bool, extra: &[PathBuf]) -> ExitCode {
-    println!("{}", tr("=== Бинари ===", "=== Binaries ==="));
-    for p in find_bin_targets(extra) {
-        println!("  {}: {}", p.display(), patch_binary(&p));
-    }
-    println!("\n=== IDE JS ===");
-    for p in find_js_targets(extra) {
-        println!("  {}: {}", p.display(), patch_js(&p, skip_node));
-    }
-    println!("\n{}: {}", tr("Бэкапы", "Backups"), backup_dir().display());
-    println!("{}", tr("Перезапустите Antigravity / Antigravity IDE.", "Restart Antigravity / Antigravity IDE."));
+    print!("{}", run_apply_output(skip_node, extra));
     ExitCode::SUCCESS
 }
 
 fn cmd_revert(extra: &[PathBuf]) -> ExitCode {
-    for p in find_bin_targets(extra) {
-        println!("  {}: {}", p.display(), revert_file(&p, "Antigravity / agy"));
-    }
-    for p in find_js_targets(extra) {
-        println!("  {}: {}", p.display(), revert_file(&p, "Antigravity IDE"));
-    }
+    print!("{}", run_revert_output(extra));
     ExitCode::SUCCESS
 }
 
@@ -126,7 +158,7 @@ fn enable_utf8_console() {
 #[cfg(not(windows))]
 fn enable_utf8_console() {}
 
-fn open_url(url: &str) {
+pub fn open_url(url: &str) {
     println!("{}: {url}", tr("Чат поддержки", "Support chat"));
     #[cfg(windows)]
     let res = Command::new("cmd").args(["/C", "start", "", url]).spawn();
@@ -231,7 +263,14 @@ fn main() -> ExitCode {
     let args = init_language(&raw_args);
     let extra = if args.len() > 1 { parse_extra_paths(&args[1..]) } else { Vec::new() };
     match args.first().map(String::as_str) {
-        None => run_menu(),
+        None | Some("gui") | Some("--gui") => match gui::run_gui() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{}: {e}", tr("GUI недоступен, переход в консольное меню", "GUI unavailable, falling back to CLI menu"));
+                run_menu()
+            }
+        },
+        Some("--cli") | Some("menu") => run_menu(),
         Some("status") => cmd_status(&extra),
         Some("apply") => cmd_apply(args[1..].iter().any(|a| a == "--no-node"), &extra),
         Some("revert") => cmd_revert(&extra),
@@ -248,8 +287,8 @@ fn main() -> ExitCode {
             eprintln!(
                 "{}",
                 tr(
-                    "Использование: ag-unblock [status | apply [--no-node] | revert | verify | add-path <путь> | support] [--path <путь>] [--lang ru|en]",
-                    "Usage: ag-unblock [status | apply [--no-node] | revert | verify | add-path <path> | support] [--path <path>] [--lang ru|en]"
+                    "Использование: ag-unblock [gui | --cli | status | apply [--no-node] | revert | verify | add-path <путь> | support] [--path <путь>] [--lang ru|en]",
+                    "Usage: ag-unblock [gui | --cli | status | apply [--no-node] | revert | verify | add-path <path> | support] [--path <path>] [--lang ru|en]"
                 )
             );
             ExitCode::from(2)
