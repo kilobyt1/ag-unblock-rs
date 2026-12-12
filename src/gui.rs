@@ -29,10 +29,17 @@ struct AgUnblockApp {
 
 impl AgUnblockApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        let mut visuals = egui::Visuals::dark();
+        visuals.override_text_color = Some(egui::Color32::from_rgb(235, 237, 242));
+        visuals.extreme_bg_color = egui::Color32::from_rgb(22, 24, 29);
+        cc.egui_ctx.set_visuals(visuals);
+
         let mut style = (*cc.egui_ctx.style()).clone();
         style.spacing.item_spacing = egui::vec2(8.0, 8.0);
         style.spacing.button_padding = egui::vec2(12.0, 6.0);
+        style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(14.0));
+        style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
+        style.text_styles.insert(egui::TextStyle::Monospace, egui::FontId::monospace(13.5));
         cc.egui_ctx.set_style(style);
 
         let mut app = Self {
@@ -122,7 +129,7 @@ impl AgUnblockApp {
                         "Без локального прокси, фоновых служб и изменения системного DNS.",
                         "No local proxy, no background services, no system DNS modifications.",
                     ))
-                    .weak(),
+                    .color(egui::Color32::from_rgb(185, 193, 205)),
                 );
                 ui.add_space(10.0);
                 ui.separator();
@@ -211,7 +218,6 @@ impl eframe::App for AgUnblockApp {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             let busy = self.is_busy();
-            let mut hovered_hint: Option<&str> = None;
 
             ui.add_enabled_ui(!busy, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -219,16 +225,14 @@ impl eframe::App for AgUnblockApp {
                         "Пропатчить бинари (language_server, agy) и IDE main.js с проверкой Node.js и сохранением бэкапов",
                         "Patch binaries (language_server, agy) and IDE main.js with Node.js syntax check and automatic backups",
                     );
-                    let r = Self::action_button(
+                    if Self::action_button(
                         ui,
                         tr("Применить патч", "Apply patch"),
                         Some(egui::Color32::from_rgb(38, 125, 72)),
                         h_apply,
-                    );
-                    if r.hovered() {
-                        hovered_hint = Some(h_apply);
-                    }
-                    if r.clicked() {
+                    )
+                    .clicked()
+                    {
                         self.start_task(
                             tr("Применить патч", "Apply patch").to_string(),
                             ctx.clone(),
@@ -240,16 +244,14 @@ impl eframe::App for AgUnblockApp {
                         "Применить патч без проверки синтаксиса main.js через Node.js (если Node.js не установлен)",
                         "Apply patch without Node.js syntax check for main.js (use when Node.js is not installed)",
                     );
-                    let r = Self::action_button(
+                    if Self::action_button(
                         ui,
                         tr("Применить (--no-node)", "Apply (--no-node)"),
                         None,
                         h_nonode,
-                    );
-                    if r.hovered() {
-                        hovered_hint = Some(h_nonode);
-                    }
-                    if r.clicked() {
+                    )
+                    .clicked()
+                    {
                         self.start_task(
                             tr("Применить (--no-node)", "Apply (--no-node)").to_string(),
                             ctx.clone(),
@@ -261,11 +263,7 @@ impl eframe::App for AgUnblockApp {
                         "Показать найденные файлы Antigravity, статус патча и текущие DNS-записи",
                         "Show detected Antigravity files, patch status, and current DNS records",
                     );
-                    let r = Self::action_button(ui, tr("Статус", "Status"), None, h_status);
-                    if r.hovered() {
-                        hovered_hint = Some(h_status);
-                    }
-                    if r.clicked() {
+                    if Self::action_button(ui, tr("Статус", "Status"), None, h_status).clicked() {
                         self.start_task(
                             tr("Статус", "Status").to_string(),
                             ctx.clone(),
@@ -277,11 +275,7 @@ impl eframe::App for AgUnblockApp {
                         "Откатить все изменения и восстановить оригинальные файлы из папки backup/",
                         "Revert all changes and restore original files from backup/",
                     );
-                    let r = Self::action_button(ui, tr("Откатить", "Revert"), None, h_revert);
-                    if r.hovered() {
-                        hovered_hint = Some(h_revert);
-                    }
-                    if r.clicked() {
+                    if Self::action_button(ui, tr("Откатить", "Revert"), None, h_revert).clicked() {
                         self.start_task(
                             tr("Откатить", "Revert").to_string(),
                             ctx.clone(),
@@ -293,16 +287,14 @@ impl eframe::App for AgUnblockApp {
                         "Проверить DNS, TLS-сертификаты Google, IPv4/IPv6, геолокацию Google и ответ API (401)",
                         "Check DNS, Google TLS certificates, IPv4/IPv6, Google Geolocation, and API 401 probe",
                     );
-                    let r = Self::action_button(
+                    if Self::action_button(
                         ui,
                         tr("Проверить сеть (verify)", "Verify network"),
                         None,
                         h_verify,
-                    );
-                    if r.hovered() {
-                        hovered_hint = Some(h_verify);
-                    }
-                    if r.clicked() {
+                    )
+                    .clicked()
+                    {
                         self.start_task(
                             tr("Проверка сети", "Network verify").to_string(),
                             ctx.clone(),
@@ -314,23 +306,19 @@ impl eframe::App for AgUnblockApp {
                     }
                 });
 
-                let hint_text = hovered_hint.unwrap_or_else(|| {
-                    tr(
-                        "Наведите на кнопку для описания. Перед патчем закройте Antigravity / IDE.",
-                        "Hover over a button to see its description. Close Antigravity / IDE before patching.",
-                    )
-                });
-                ui.label(egui::RichText::new(hint_text).small().weak());
-
-                ui.add_space(4.0);
+                ui.add_space(6.0);
 
                 ui.horizontal(|ui| {
                     ui.label(tr("Свой путь:", "Custom path:"));
                     let edit = egui::TextEdit::singleline(&mut self.custom_path)
-                        .hint_text(tr(
-                            "/путь/к/папке Antigravity или файлу",
-                            "/path/to/Antigravity folder or file",
-                        ))
+                        .hint_text(
+                            egui::RichText::new(tr(
+                                "/путь/к/папке Antigravity или файлу",
+                                "/path/to/Antigravity folder or file",
+                            ))
+                            .size(13.5)
+                            .color(egui::Color32::from_rgb(145, 152, 165)),
+                        )
                         .desired_width(ui.available_width() - 140.0);
                     let resp = ui.add(edit);
                     let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
