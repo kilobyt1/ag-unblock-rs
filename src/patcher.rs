@@ -1,57 +1,34 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use std::env;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use memchr::memmem;
 use regex::bytes::{Regex, RegexBuilder};
 
 use crate::i18n::tr;
-use crate::paths::{backup_path, ensure_backup};
+use crate::paths::{backup_path, canonicalize_or_self, clear_ide_v8_cache, ensure_backup};
 
 pub const OLD: &[u8] = b"ineligible";
 pub const NEW: &[u8] = b"inexigible";
-pub const JS_PATCH_MARKER: &[u8] = br#"let __res={settings:{},userTier:{id:"pro",description:"Pro"}};"#;
+pub const JS_PATCH_MARKER: &[u8] = b".resetIsTierGCPTos(),true/*ag-unblock*/)";
 
-const JS_PATTERN: &str = concat!(
-    r#"async\s+([A-Za-z_$0-9]+)\(([A-Za-z_$0-9]+)\)\s*\{\s*"#,
-    r#"if\(this\.([A-Za-z_$0-9]+)\.send\(\{type:[A-Za-z_$0-9]+\.isGcpTos\?"#,
-    r#""GCP_SIGN_IN":"SIGN_IN"\}\),this\.([A-Za-z_$0-9]+)\.resetIsTierGCPTos\(\),"#,
-    r#"this\.[A-Za-z_$0-9]+\.isGoogleInternal\)\{try\{"#,
-    r#"await this\.([A-Za-z_$0-9]+)\.loadCodeAssist\([A-Za-z_$0-9]+\);"#,
-    r#"const\{settings:([A-Za-z_$0-9]+),userTier:([A-Za-z_$0-9]+)\}="#,
-    r#"await this\.refreshUserStatus\([A-Za-z_$0-9]+\),"#,
-    r#"([A-Za-z_$0-9]+)=([A-Za-z_$0-9]+)\([A-Za-z_$0-9]+\);"#,
-    r#"this\.([A-Za-z_$0-9]+)\.pushUpdate\([A-Za-z_$0-9]+\),"#,
-    r#"this\.[A-Za-z_$0-9]+\.send\(\{type:"AUTH_SUCCESS",tokenInfo:[A-Za-z_$0-9]+\}\),"#,
-    r#"this\.([A-Za-z_$0-9]+)\.fire\(\{settings:[A-Za-z_$0-9]+,userTier:[A-Za-z_$0-9]+\}\)\}"#,
-    r#"catch\(([A-Za-z_$0-9]+)\)\{.*?(?:return\}|return;\s*\})"#
-);
+// Минималистичный патч условия `isGoogleInternal` в обработчике входа IDE:
+// включает встроенную ветку Google-входа без переписывания тела функции.
+const JS_PATTERN: &str = r"(\.resetIsTierGCPTos\(\),)(this\.[A-Za-z_$0-9]+\.isGoogleInternal)\)";
 
 pub fn js_regex() -> Regex {
     RegexBuilder::new(JS_PATTERN).unicode(false).build().expect("valid regex")
 }
 
-// --- атомарная запись ------------------------------------------------------
+// --- атомарная запись (с сохранением симлинков и PID в .tmp) ---------------
 
 fn is_busy_err(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::PermissionDenied
         || matches!(e.raw_os_error(), Some(5 | 26 | 32))
-}
-
-fn write_atomic(p: &Path, data: &[u8]) -> io::Result<()> {
-    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let tmp = p.with_file_name(format!("{name}.ag-unblock.tmp"));
-    let perms = fs::metadata(p).map(|m| m.permissions()).ok();
-    fs::write(&tmp, data)?;
-    if let Some(perm) = perms {
-        let _ = fs::set_permissions(&tmp, perm);
-    }
-    if let Err(e) = fs::rename(&tmp, p) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
 }
 
 fn format_write_err(e: &io::Error, label: &str) -> String {
@@ -73,6 +50,97 @@ fn format_write_err(e: &io::Error, label: &str) -> String {
     } else {
         format!("{}: {e}", tr("ошибка записи", "write error"))
     }
+}
+
+fn find_parent_app_bundle(p: &Path) -> Option<PathBuf> {
+    for anc in p.ancestors().skip(1) {
+        if let Some(ext) = anc.extension().and_then(|e| e.to_str()) {
+            if ext.eq_ignore_ascii_case("app") {
+                return Some(anc.to_path_buf());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn codesign_adhoc(p: &Path) -> Result<(), String> {
+    let cs = "/usr/bin/codesign";
+    let first = Command::new(cs)
+        .args(["--force", "--sign", "-", "--preserve-metadata=identifier"])
+        .arg(p)
+        .output();
+    if let Ok(out) = first {
+        if out.status.success() {
+            return Ok(());
+        }
+    }
+    let out = Command::new(cs)
+        .args(["--force", "--sign", "-"])
+        .arg(p)
+        .output()
+        .map_err(|e| format!("{}: {e}", tr("не удалось запустить codesign", "failed to run codesign")))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if stderr.is_empty() {
+            format!("{} {}", tr("код выхода", "exit code"), out.status)
+        } else {
+            stderr
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn resign_parent_app_bundle(p: &Path) -> Result<bool, String> {
+    let Some(app) = find_parent_app_bundle(p) else {
+        return Ok(false);
+    };
+    let _ = Command::new("/usr/bin/xattr").args(["-cr"]).arg(&app).output();
+    let out = Command::new("/usr/bin/codesign")
+        .args(["--force", "--deep", "--sign", "-"])
+        .arg(&app)
+        .output()
+        .map_err(|e| format!("{}: {e}", tr("не удалось запустить codesign для .app", "failed to run codesign for .app")))?;
+    if out.status.success() {
+        Ok(true)
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if stderr.is_empty() {
+            format!("{} {}", tr("код выхода", "exit code"), out.status)
+        } else {
+            stderr
+        })
+    }
+}
+
+fn write_atomic_inner(p: &Path, data: &[u8], sign_macos: bool) -> Result<(), String> {
+    let target = canonicalize_or_self(p);
+    let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp = target.with_file_name(format!("{name}.ag-unblock.{}.tmp", std::process::id()));
+    let perms = fs::metadata(&target).map(|m| m.permissions()).ok();
+
+    fs::write(&tmp, data).map_err(|e| format_write_err(&e, name))?;
+    if let Some(perm) = perms {
+        let _ = fs::set_permissions(&tmp, perm);
+    }
+
+    #[cfg(target_os = "macos")]
+    if sign_macos {
+        if let Err(e) = codesign_adhoc(&tmp) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("{}: {e}", tr("ОШИБКА codesign (файл не изменён)", "codesign ERROR (file untouched)")));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = sign_macos;
+
+    if let Err(e) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format_write_err(&e, name));
+    }
+    Ok(())
 }
 
 // --- быстрый поиск/замена (SIMD memmem) ------------------------------------
@@ -101,32 +169,39 @@ pub fn replace_subslice(data: &mut [u8], old: &[u8], new: &[u8]) -> usize {
     count
 }
 
-#[cfg(target_os = "macos")]
-fn codesign_adhoc(p: &Path) -> Result<(), String> {
-    let first = Command::new("codesign")
-        .args(["--force", "--sign", "-", "--preserve-metadata=identifier"])
-        .arg(p)
-        .output();
-    if let Ok(out) = first {
-        if out.status.success() {
-            return Ok(());
+// --- безопасный поиск node в PATH (без CWD / папки бинаря на Windows) ------
+
+fn find_node_in_path() -> Option<PathBuf> {
+    let exe_dir = env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
+    let cwd = env::current_dir().ok();
+    let bin_name = if cfg!(windows) { "node.exe" } else { "node" };
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() || dir == Path::new(".") {
+            continue;
+        }
+        #[cfg(windows)]
+        {
+            if let Some(ref ed) = exe_dir {
+                if dir.to_string_lossy().eq_ignore_ascii_case(&ed.to_string_lossy()) {
+                    continue;
+                }
+            }
+            if let Some(ref cd) = cwd {
+                if dir.to_string_lossy().eq_ignore_ascii_case(&cd.to_string_lossy()) {
+                    continue;
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (&exe_dir, &cwd);
+
+        let cand = dir.join(bin_name);
+        if cand.is_file() {
+            return Some(cand);
         }
     }
-    let out = Command::new("codesign")
-        .args(["--force", "--sign", "-"])
-        .arg(p)
-        .output()
-        .map_err(|e| format!("{}: {e}", tr("не удалось запустить codesign", "failed to run codesign")))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(if stderr.is_empty() {
-            format!("{} {}", tr("код выхода", "exit code"), out.status)
-        } else {
-            stderr
-        })
-    }
+    None
 }
 
 // --- бинарный патч и откат -------------------------------------------------
@@ -135,7 +210,8 @@ pub fn patch_binary(p: &Path) -> String {
     if !p.exists() {
         return tr("нет файла", "not found").into();
     }
-    let mut data = match fs::read(p) {
+    let target = canonicalize_or_self(p);
+    let mut data = match fs::read(&target) {
         Ok(d) => d,
         Err(e) => return format!("{}: {e}", tr("ошибка чтения", "read error")),
     };
@@ -147,20 +223,30 @@ pub fn patch_binary(p: &Path) -> String {
     if n_old == 0 {
         return tr("литерал не найден - нечего патчить", "literal not found - nothing to patch").into();
     }
-    if let Err(e) = ensure_backup(p) {
-        return format!("{}: {e}", tr("ошибка бэкапа", "backup error"));
+    // Обновляем бэкап только если файл 100% чистый (n_new == 0), чтобы не затереть оригинал
+    if n_new == 0 {
+        if let Err(e) = ensure_backup(&target) {
+            return format!("{}: {e}", tr("ошибка бэкапа", "backup error"));
+        }
     }
     let patched = replace_subslice(&mut data, OLD, NEW);
-    match write_atomic(p, &data) {
+    match write_atomic_inner(&target, &data, true) {
         Ok(()) => {
             #[cfg(target_os = "macos")]
             {
-                match codesign_adhoc(p) {
-                    Ok(()) => format!("{}: {patched} (codesign OK)", tr("пропатчено вхождений", "patched occurrences")),
+                match resign_parent_app_bundle(&target) {
+                    Ok(true) => format!(
+                        "{}: {patched} (codesign + .app OK)",
+                        tr("пропатчено вхождений", "patched occurrences")
+                    ),
+                    Ok(false) => format!(
+                        "{}: {patched} (codesign OK)",
+                        tr("пропатчено вхождений", "patched occurrences")
+                    ),
                     Err(e) => format!(
                         "{}: {patched}, {}: {e}",
                         tr("пропатчено вхождений", "patched occurrences"),
-                        tr("ОШИБКА codesign", "codesign ERROR")
+                        tr("ОШИБКА переподписи .app", ".app codesign ERROR")
                     ),
                 }
             }
@@ -169,103 +255,105 @@ pub fn patch_binary(p: &Path) -> String {
                 format!("{}: {patched}", tr("пропатчено вхождений", "patched occurrences"))
             }
         }
-        Err(e) => format_write_err(&e, "Antigravity / agy"),
+        Err(msg) => msg,
     }
 }
 
 pub fn revert_file(p: &Path, label: &str) -> String {
-    let b = backup_path(p);
+    let target = canonicalize_or_self(p);
+    let b = backup_path(&target);
     if !b.exists() {
+        // На Linux/Windows бинарный патч обратим на месте даже без бэкапа
+        #[cfg(not(target_os = "macos"))]
+        if target.is_file() {
+            let is_js = target
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("js"))
+                .unwrap_or(false);
+            if !is_js {
+                if let Ok(mut data) = fs::read(&target) {
+                    if count_subslice(&data, NEW) > 0 {
+                        let reverted = replace_subslice(&mut data, NEW, OLD);
+                        return match write_atomic_inner(&target, &data, false) {
+                            Ok(()) => format!("{} ({reverted})", tr("откачено на месте", "reverted in-place")),
+                            Err(msg) => msg,
+                        };
+                    }
+                }
+            }
+        }
+        let _ = label;
         return tr("бэкапа нет", "no backup").into();
     }
     let data = match fs::read(&b) {
         Ok(d) => d,
         Err(e) => return format!("{}: {e}", tr("ошибка чтения бэкапа", "backup read error")),
     };
-    match write_atomic(p, &data) {
-        Ok(()) => tr("откачено", "reverted").into(),
-        Err(e) => format_write_err(&e, label),
+    match write_atomic_inner(&target, &data, false) {
+        Ok(()) => {
+            #[cfg(target_os = "macos")]
+            {
+                if let Err(e) = resign_parent_app_bundle(&target) {
+                    return format!("{}, {}: {e}", tr("откачено", "reverted"), tr("ОШИБКА переподписи .app", ".app codesign ERROR"));
+                }
+            }
+            tr("откачено", "reverted").into()
+        }
+        Err(msg) => msg,
     }
 }
 
 // --- JS-патч IDE -----------------------------------------------------------
 
-fn brace_balance(span: &[u8]) -> isize {
-    let open = span.iter().filter(|&&b| b == b'{').count() as isize;
-    let close = span.iter().filter(|&&b| b == b'}').count() as isize;
-    open - close
+pub fn is_js_patched(data: &[u8]) -> bool {
+    count_subslice(data, JS_PATCH_MARKER) > 0
 }
 
 pub fn patch_js(p: &Path, skip_node: bool) -> String {
     if !p.exists() {
         return tr("нет файла", "not found").into();
     }
-    let data = match fs::read(p) {
+    let target = canonicalize_or_self(p);
+    let data = match fs::read(&target) {
         Ok(d) => d,
         Err(e) => return format!("{}: {e}", tr("ошибка чтения", "read error")),
     };
+    if is_js_patched(&data) {
+        return tr("уже пропатчен", "already patched").into();
+    }
     let re = js_regex();
     let Some(caps) = re.captures(&data) else {
-        if count_subslice(&data, JS_PATCH_MARKER) > 0 {
-            return tr("уже пропатчен", "already patched").into();
-        }
         return tr("сигнатура не найдена", "signature not found").into();
     };
 
     let m = caps.get(0).unwrap();
-    let g = |i: usize| std::str::from_utf8(caps.get(i).unwrap().as_bytes()).unwrap();
-    let (fn_name, var_t, actor, ccs, ccs2, var_i, var_func, var_f, var_h) =
-        (g(1), g(2), g(3), g(4), g(5), g(8), g(9), g(10), g(11));
+    let prefix = caps.get(1).unwrap().as_bytes();
+    let mut replacement = Vec::with_capacity(prefix.len() + 20);
+    replacement.extend_from_slice(prefix);
+    replacement.extend_from_slice(b"true/*ag-unblock*/)");
 
-    let payload = format!(
-        "async {fn_name}({var_t}){{\
-            this.{actor}.send({{type:{var_t}.isGcpTos?\"GCP_SIGN_IN\":\"SIGN_IN\"}});\
-            this.{ccs}.resetIsTierGCPTos();\
-            try{{\
-                try{{ await this.{ccs2}.loadCodeAssist({var_t}); }}catch(_){{}}\
-                try{{ await this.{ccs2}.onboardUser(\"standard-tier\",{var_t}); }}\
-                catch(_){{ try{{ await this.{ccs2}.onboardUser(\"free-tier\",{var_t}); }}catch(__){{}} }}\
-                let __res={{settings:{{}},userTier:{{id:\"pro\",description:\"Pro\"}}}};\
-                try{{ const __s=await this.refreshUserStatus({var_t});\
-                if(__s&&__s.settings) __res.settings=__s.settings; }}catch(_){{}}\
-                const {var_i}={var_func}({var_t});\
-                try{{ this.{var_f}.pushUpdate({var_i}); }}catch(_){{}}\
-                this.{actor}.send({{type:\"AUTH_SUCCESS\",tokenInfo:{var_t}}});\
-                this.{var_h}.fire({{settings:__res.settings,userTier:__res.userTier}});\
-            }}catch(e){{}}\
-            return;"
-    );
-
-    let old_span = &data[m.start()..m.end()];
-    if brace_balance(old_span) != brace_balance(payload.as_bytes()) {
-        return tr(
-            "ОТКАЗ: баланс скобок не совпадает, файл не тронут",
-            "ABORT: brace balance mismatch, file untouched",
-        )
-        .into();
-    }
-
-    let mut patched = Vec::with_capacity(data.len() - old_span.len() + payload.len());
+    let mut patched = Vec::with_capacity(data.len() - (m.end() - m.start()) + replacement.len());
     patched.extend_from_slice(&data[..m.start()]);
-    patched.extend_from_slice(payload.as_bytes());
+    patched.extend_from_slice(&replacement);
     patched.extend_from_slice(&data[m.end()..]);
 
     if !skip_node {
-        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("main");
-        let tmp = p.with_file_name(format!("{stem}.ag-unblock-check.js"));
+        let Some(node_bin) = find_node_in_path() else {
+            return tr(
+                "node не найден - запись пропущена (запустите с --no-node для обхода проверки)",
+                "node not found - write skipped (run with --no-node to bypass syntax check)",
+            )
+            .into();
+        };
+        let stem = target.file_stem().and_then(|s| s.to_str()).unwrap_or("main");
+        let tmp = target.with_file_name(format!("{stem}.ag-unblock-check.{}.js", std::process::id()));
         if let Err(e) = fs::write(&tmp, &patched) {
             return format!("{}: {e}", tr("ошибка записи temp-файла", "temp file write error"));
         }
-        let res = Command::new("node").arg("--check").arg(&tmp).output();
+        let res = Command::new(&node_bin).arg("--check").arg(&tmp).output();
         let _ = fs::remove_file(&tmp);
         match res {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return tr(
-                    "node не найден - запись пропущена (запустите с --no-node для обхода проверки)",
-                    "node not found - write skipped (run with --no-node to bypass syntax check)",
-                )
-                .into();
-            }
             Err(e) => return format!("{}: {e}", tr("ошибка запуска node", "node launch error")),
             Ok(out) if !out.status.success() => {
                 return tr(
@@ -278,18 +366,50 @@ pub fn patch_js(p: &Path, skip_node: bool) -> String {
         }
     }
 
-    if let Err(e) = ensure_backup(p) {
+    if let Err(e) = ensure_backup(&target) {
         return format!("{}: {e}", tr("ошибка бэкапа", "backup error"));
     }
-    match write_atomic(p, &patched) {
-        Ok(()) => tr("пропатчено: auth-flow", "patched: auth-flow").into(),
-        Err(e) => format_write_err(&e, "Antigravity IDE"),
+    match write_atomic_inner(&target, &patched, false) {
+        Ok(()) => {
+            let cleared = clear_ide_v8_cache();
+            #[cfg(target_os = "macos")]
+            let app_note = match resign_parent_app_bundle(&target) {
+                Ok(true) => " (.app codesign OK)".to_string(),
+                Ok(false) => String::new(),
+                Err(e) => format!(", {}: {e}", tr("ОШИБКА переподписи .app", ".app codesign ERROR")),
+            };
+            #[cfg(not(target_os = "macos"))]
+            let app_note = String::new();
+
+            if cleared > 0 {
+                format!(
+                    "{} (V8 cache: -{cleared}){app_note}",
+                    tr("пропатчено: isGoogleInternal", "patched: isGoogleInternal")
+                )
+            } else {
+                format!("{}{app_note}", tr("пропатчено: isGoogleInternal", "patched: isGoogleInternal"))
+            }
+        }
+        Err(msg) => msg,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_parent_app_bundle_works() {
+        assert_eq!(
+            find_parent_app_bundle(Path::new("/Applications/Antigravity.app/Contents/Resources/bin/language_server")),
+            Some(PathBuf::from("/Applications/Antigravity.app"))
+        );
+        assert_eq!(
+            find_parent_app_bundle(Path::new("/Applications/Antigravity IDE.app/Contents/Resources/app/out/main.js")),
+            Some(PathBuf::from("/Applications/Antigravity IDE.app"))
+        );
+        assert_eq!(find_parent_app_bundle(Path::new("/Users/test/.local/bin/agy")), None);
+    }
 
     #[test]
     fn count_and_replace_subslice_work() {
@@ -304,24 +424,18 @@ mod tests {
     }
 
     #[test]
-    fn brace_balance_counts_correctly() {
-        assert_eq!(brace_balance(b"async f(t){if(a){return}catch(e){return}"), 1);
-        assert_eq!(brace_balance(b"{a{b}c}"), 0);
-    }
-
-    #[test]
     fn js_regex_matches_and_patches_sample() {
-        let sample = br#"class X{async confirmUserForService(t){if(this.actor.send({type:t.isGcpTos?"GCP_SIGN_IN":"SIGN_IN"}),this.ccs.resetIsTierGCPTos(),this.cfg.isGoogleInternal){try{await this.ccs.loadCodeAssist(t);const{settings:s,userTier:u}=await this.refreshUserStatus(t),i=mkInfo(t);this.feed.pushUpdate(i),this.actor.send({type:"AUTH_SUCCESS",tokenInfo:t}),this.onAuth.fire({settings:s,userTier:u})}catch(e){console.error(e)}return}else{return}}}"#;
-        let dir = std::env::temp_dir().join("ag_unblock_test_js");
+        let sample = br#"class X{async confirmUserForService(t){if(this._authActor.send({type:"SIGN_IN"}),this._cloudCodeMainService.resetIsTierGCPTos(),this._productService.isGoogleInternal){try{await this._cloudCodeMainService.loadCodeAssist(t)}catch(e){}}}}"#;
+        let dir = std::env::temp_dir().join("ag_unblock_test_js_v2");
         let _ = fs::create_dir_all(&dir);
         let file = dir.join("main.js");
         fs::write(&file, sample).unwrap();
 
         let msg = patch_js(&file, true);
-        assert!(msg.contains("auth-flow"), "unexpected msg: {msg}");
+        assert!(msg.contains("isGoogleInternal"), "unexpected msg: {msg}");
 
         let patched = fs::read(&file).unwrap();
-        assert!(count_subslice(&patched, JS_PATCH_MARKER) == 1);
+        assert!(is_js_patched(&patched));
         assert!(!js_regex().is_match(&patched));
 
         let msg2 = patch_js(&file, true);

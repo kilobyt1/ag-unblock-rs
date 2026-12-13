@@ -10,9 +10,9 @@ Video guide: https://youtu.be/8Q700iW13E8
 
 ## Features
 
-- **Single self-contained binary** — static Linux (`musl`, no `glibc` dependency), static CRT Windows (no `VCRUNTIME140.dll`), and native macOS (`arm64` + `x64`).
-- **Client binary patch**: replaces the 10-byte protobuf literal `ineligible` → `inexigible` in `language_server` and `agy` without shifting offsets or changing file size. On macOS, automatically runs ad-hoc `codesign --force --sign -`.
-- **IDE JS patch (`main.js`)**: patches the sign-in handler to proceed to `AUTH_SUCCESS` (`userTier: pro`), verifying brace balance and JS syntax via `node --check` (or `--no-node` if Node.js is not installed).
+- **Single self-contained binary** — Linux x64 (Ubuntu 22.04+ / glibc 2.35), static CRT Windows (no `VCRUNTIME140.dll`), and native macOS (`arm64` + `x64`).
+- **Client binary patch**: replaces the 10-byte protobuf literal `ineligible` → `inexigible` in `language_server` and `agy` without shifting offsets or changing file size. On macOS, automatically runs ad-hoc `codesign --force --sign -` before atomic replacement.
+- **IDE JS patch (`main.js`)**: patches the `isGoogleInternal` gate in the sign-in handler, verifies JS syntax via `node --check` (or `--no-node`), and clears Electron V8 bytecode caches.
 - **Safe backups & atomic revert**: saves fresh originals to `backup/` next to the binary and writes atomically via temporary files.
 - **Network & GeoIP diagnostics (`verify`)**: checks system DNS, TLS certificates (`rustls` + `webpki-roots`), loopback leftovers, Cloudflare IPv4/IPv6 trace, Google GeoIP (`policies.google.com`), and probes `POST /v1internal:loadCodeAssist` (expecting HTTP `401 UNAUTHENTICATED`).
 - **Bilingual UI (EN / RU)**: auto-detects OS locale, switchable in the menu (`8`), via `--lang en|ru`, or `AG_UNBLOCK_LANG=en`.

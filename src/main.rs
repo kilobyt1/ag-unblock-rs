@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 mod gui;
 mod i18n;
 mod net;
@@ -8,12 +10,13 @@ use std::env;
 use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::io::{self, Write};
+use std::panic;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
 use i18n::{init_language, is_ru, set_ru, tr};
 use net::{cmd_verify, resolve_v4, AUTH_HOST, GATE_HOSTS};
-use patcher::{count_subslice, js_regex, patch_binary, patch_js, revert_file, JS_PATCH_MARKER, NEW, OLD};
+use patcher::{count_subslice, is_js_patched, patch_binary, patch_js, revert_file, NEW, OLD};
 use paths::{backup_dir, clean_path, find_bin_targets, find_js_targets, save_custom_path};
 
 pub const SUPPORT_URL: &str = "https://t.me/+_jsj3pvTqwc4Yzg6";
@@ -56,7 +59,6 @@ pub fn run_status_output(extra: &[PathBuf]) -> String {
         "\n{}",
         tr("=== IDE: JS-обработчик отказа ===", "=== IDE: JS auth-gate handler ===")
     );
-    let re = js_regex();
     for p in find_js_targets(extra) {
         let _ = writeln!(out, "  {}", p.display());
         if !p.exists() {
@@ -65,7 +67,7 @@ pub fn run_status_output(extra: &[PathBuf]) -> String {
         }
         match fs::read(&p) {
             Ok(d) => {
-                let patched = !re.is_match(&d) && count_subslice(&d, JS_PATCH_MARKER) > 0;
+                let patched = is_js_patched(&d);
                 let _ = writeln!(
                     out,
                     "      -> {}",
@@ -159,11 +161,15 @@ fn enable_utf8_console() {
 fn enable_utf8_console() {}
 
 pub fn open_url(url: &str) {
-    println!("{}: {url}", tr("Чат поддержки", "Support chat"));
+    println!("{}: {url}", tr("Открытие", "Opening"));
     #[cfg(windows)]
-    let res = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    let res = {
+        let sys_root = env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let cmd_path = PathBuf::from(sys_root).join("System32").join("cmd.exe");
+        Command::new(cmd_path).args(["/C", "start", "", url]).spawn()
+    };
     #[cfg(target_os = "macos")]
-    let res = Command::new("open").arg(url).spawn();
+    let res = Command::new("/usr/bin/open").arg(url).spawn();
     #[cfg(all(not(windows), not(target_os = "macos")))]
     let res = Command::new("xdg-open").arg(url).spawn();
     if let Err(e) = res {
@@ -263,10 +269,20 @@ fn main() -> ExitCode {
     let args = init_language(&raw_args);
     let extra = if args.len() > 1 { parse_extra_paths(&args[1..]) } else { Vec::new() };
     match args.first().map(String::as_str) {
-        None | Some("gui") | Some("--gui") => match gui::run_gui() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
+        None | Some("gui") | Some("--gui") => match panic::catch_unwind(gui::run_gui) {
+            Ok(Ok(())) => ExitCode::SUCCESS,
+            Ok(Err(e)) => {
                 eprintln!("{}: {e}", tr("GUI недоступен, переход в консольное меню", "GUI unavailable, falling back to CLI menu"));
+                run_menu()
+            }
+            Err(_) => {
+                eprintln!(
+                    "{}",
+                    tr(
+                        "GUI не смог инициализироваться (OpenGL/драйвер), переход в консольное меню",
+                        "GUI failed to initialize (OpenGL/driver), falling back to CLI menu"
+                    )
+                );
                 run_menu()
             }
         },

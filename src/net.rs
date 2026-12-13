@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 use std::fmt::Write as FmtWrite;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
@@ -18,6 +20,9 @@ pub const GATE_HOSTS: &[&str] = &[
     "aicode.googleapis.com",
 ];
 pub const AUTH_HOST: &str = "oauth2.googleapis.com";
+
+const MAX_SMALL_RESPONSE: u64 = 64 * 1024;
+const MAX_HTML_RESPONSE: u64 = 2 * 1024 * 1024;
 
 pub fn resolve_v4(host: &str) -> Vec<Ipv4Addr> {
     let Ok(addrs) = (host, 443).to_socket_addrs() else {
@@ -118,11 +123,23 @@ fn connect_tls(
     connect_tls_ip(host, IpAddr::V4(ip), 8, cfg)
 }
 
+fn read_limited<R: Read>(reader: &mut R, limit: u64) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    let mut limited = reader.take(limit);
+    if let Err(e) = limited.read_to_end(&mut buf) {
+        if buf.is_empty() {
+            return Err(format!("read: {e}"));
+        }
+    }
+    Ok(buf)
+}
+
 fn https_get(
     host: &str,
     ip: IpAddr,
     path: &str,
     extra_headers: &str,
+    max_bytes: u64,
     cfg: Arc<ClientConfig>,
 ) -> Result<String, String> {
     let mut stream = connect_tls_ip(host, ip, 5, cfg)?;
@@ -137,12 +154,7 @@ fn https_get(
     );
     stream.write_all(req.as_bytes()).map_err(|e| format!("write: {e}"))?;
     stream.flush().map_err(|e| format!("flush: {e}"))?;
-    let mut buf = Vec::new();
-    if let Err(e) = stream.read_to_end(&mut buf) {
-        if buf.is_empty() {
-            return Err(format!("read: {e}"));
-        }
-    }
+    let buf = read_limited(&mut stream, max_bytes)?;
     let raw = String::from_utf8_lossy(&buf);
     Ok(raw.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_else(|| raw.into_owned()))
 }
@@ -159,7 +171,7 @@ fn cf_trace(ipv6: bool, cfg: Arc<ClientConfig>) -> Option<CfTrace> {
     } else {
         IpAddr::V4(*resolve_v4("www.cloudflare.com").first()?)
     };
-    let body = https_get("www.cloudflare.com", ip, "/cdn-cgi/trace", "", cfg).ok()?;
+    let body = https_get("www.cloudflare.com", ip, "/cdn-cgi/trace", "", MAX_SMALL_RESPONSE, cfg).ok()?;
     let (mut out_ip, mut loc, mut colo) = (String::new(), String::new(), String::new());
     for line in body.lines() {
         if let Some(v) = line.strip_prefix("ip=") {
@@ -175,7 +187,14 @@ fn cf_trace(ipv6: bool, cfg: Arc<ClientConfig>) -> Option<CfTrace> {
 
 fn google_geo_country(cfg: Arc<ClientConfig>) -> Option<String> {
     if let Some(&ip) = resolve_v4("policies.google.com").first() {
-        if let Ok(html) = https_get("policies.google.com", IpAddr::V4(ip), "/terms?hl=en", "", cfg.clone()) {
+        if let Ok(html) = https_get(
+            "policies.google.com",
+            IpAddr::V4(ip),
+            "/terms?hl=en",
+            "",
+            MAX_HTML_RESPONSE,
+            cfg.clone(),
+        ) {
             let re = RegexBuilder::new(r"Country version:</a>\s*([^<\n]+)")
                 .unicode(false)
                 .build()
@@ -189,7 +208,14 @@ fn google_geo_country(cfg: Arc<ClientConfig>) -> Option<String> {
         }
     }
     if let Some(&ip) = resolve_v4("www.youtube.com").first() {
-        if let Ok(html) = https_get("www.youtube.com", IpAddr::V4(ip), "/?hl=en", "Cookie: SOCS=CAI\r\n", cfg) {
+        if let Ok(html) = https_get(
+            "www.youtube.com",
+            IpAddr::V4(ip),
+            "/?hl=en",
+            "Cookie: SOCS=CAI\r\n",
+            MAX_HTML_RESPONSE,
+            cfg,
+        ) {
             let re = RegexBuilder::new(r#""countryCode":"([A-Z]{2})""#)
                 .unicode(false)
                 .build()
@@ -234,12 +260,7 @@ fn probe_gate(host: &str, ip: Ipv4Addr, cfg: Arc<ClientConfig>) -> Result<String
     );
     stream.write_all(req.as_bytes()).map_err(|e| format!("write: {e}"))?;
     stream.flush().map_err(|e| format!("flush: {e}"))?;
-    let mut buf = Vec::new();
-    if let Err(e) = stream.read_to_end(&mut buf) {
-        if buf.is_empty() {
-            return Err(format!("read: {e}"));
-        }
-    }
+    let buf = read_limited(&mut stream, MAX_SMALL_RESPONSE)?;
     let raw = String::from_utf8_lossy(&buf);
     Ok(raw.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_else(|| raw.into_owned()))
 }
@@ -452,5 +473,13 @@ mod tests {
         assert!(is_timeout_like("os error 10060"));
         assert!(is_timeout_like("TCP: connection timed out"));
         assert!(!is_timeout_like("unexpected end of file"));
+    }
+
+    #[test]
+    fn read_limited_caps_size() {
+        let big = vec![b'x'; 200];
+        let mut cursor = std::io::Cursor::new(big);
+        let got = read_limited(&mut cursor, 64).unwrap();
+        assert_eq!(got.len(), 64);
     }
 }

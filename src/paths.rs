@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 use std::collections::HashSet;
 use std::env;
 use std::fs;
@@ -64,15 +66,65 @@ pub fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+fn dir_is_writable(dir: &Path) -> bool {
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".ag-unblock-probe.{}.tmp", std::process::id()));
+    match fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn fallback_data_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(local) = env::var_os("LOCALAPPDATA") {
+            return PathBuf::from(local).join("ag-unblock");
+        }
+        home_dir().join("AppData").join("Local").join("ag-unblock")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        home_dir().join("Library").join("Application Support").join("ag-unblock")
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        if let Some(xdg) = env::var_os("XDG_DATA_HOME") {
+            if !xdg.is_empty() {
+                return PathBuf::from(xdg).join("ag-unblock");
+            }
+        }
+        home_dir().join(".local").join("share").join("ag-unblock")
+    }
+}
+
+fn state_root() -> PathBuf {
+    if let Ok(exe) = env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            if dir_is_writable(parent) {
+                return parent.to_path_buf();
+            }
+        }
+    }
+    fallback_data_dir()
+}
+
 pub fn backup_dir() -> PathBuf {
-    env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("backup")))
-        .unwrap_or_else(|| PathBuf::from("backup"))
+    state_root().join("backup")
+}
+
+pub fn canonicalize_or_self(p: &Path) -> PathBuf {
+    fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
 fn backup_key(p: &Path) -> String {
-    let s = p.to_string_lossy();
+    let resolved = canonicalize_or_self(p);
+    let s = resolved.to_string_lossy();
     if cfg!(windows) {
         sha1_hex12(s.to_lowercase().as_bytes())
     } else {
@@ -81,23 +133,30 @@ fn backup_key(p: &Path) -> String {
 }
 
 pub fn backup_path(p: &Path) -> PathBuf {
-    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("target");
-    backup_dir().join(format!("{name}.{}", backup_key(p)))
+    let resolved = canonicalize_or_self(p);
+    let name = resolved.file_name().and_then(|n| n.to_str()).unwrap_or("target");
+    backup_dir().join(format!("{name}.{}", backup_key(&resolved)))
 }
 
 pub fn ensure_backup(p: &Path) -> io::Result<PathBuf> {
+    let resolved = canonicalize_or_self(p);
     let dir = backup_dir();
     fs::create_dir_all(&dir)?;
-    let dst = backup_path(p);
-    fs::copy(p, &dst)?;
+    let dst = backup_path(&resolved);
+    let tmp = dst.with_extension(format!("bak.{}.tmp", std::process::id()));
+    if let Err(e) = fs::copy(&resolved, &tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, &dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok(dst)
 }
 
 fn paths_file() -> PathBuf {
-    env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("paths.txt")))
-        .unwrap_or_else(|| PathBuf::from("paths.txt"))
+    state_root().join("paths.txt")
 }
 
 pub fn clean_path(raw: &str) -> PathBuf {
@@ -211,8 +270,19 @@ pub fn save_custom_path(raw: &str) -> String {
         xk == key
     });
     if !exists {
-        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(paths_file()) {
-            let _ = writeln!(f, "{}", p.display());
+        let pf = paths_file();
+        if let Some(parent) = pf.parent() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                return format!("{}: {e}", tr("ошибка сохранения paths.txt", "failed to save paths.txt"));
+            }
+        }
+        let write_res = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&pf)
+            .and_then(|mut f| writeln!(f, "{}", p.display()));
+        if let Err(e) = write_res {
+            return format!("{}: {e}", tr("ошибка сохранения paths.txt", "failed to save paths.txt"));
         }
     }
     format!(
@@ -228,10 +298,11 @@ fn dedup_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for p in paths {
+        let canon = if p.exists() { canonicalize_or_self(&p) } else { p.clone() };
         let key = if cfg!(windows) {
-            p.to_string_lossy().to_lowercase()
+            canon.to_string_lossy().to_lowercase()
         } else {
-            p.to_string_lossy().into_owned()
+            canon.to_string_lossy().into_owned()
         };
         if seen.insert(key) {
             out.push(p);
@@ -343,8 +414,17 @@ pub fn find_bin_targets(extra: &[PathBuf]) -> Vec<PathBuf> {
         home.join(".gemini/bin/agy"),
         home.join(".local/bin/agy"),
     ];
+    if let Some(paths) = env::var_os("PATH") {
+        for dir in env::split_paths(&paths) {
+            let p = dir.join("agy");
+            if p.is_file() {
+                out.push(p);
+            }
+        }
+    }
     let scan_bases = [
         PathBuf::from("/opt"),
+        PathBuf::from("/usr/share"),
         home.join(".local/opt"),
         home.join(".local/share"),
     ];
@@ -370,6 +450,7 @@ pub fn find_js_targets(extra: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = vec![PathBuf::from("/opt/antigravity-ide-Linux/resources/app/out/main.js")];
     let scan_bases = [
         PathBuf::from("/opt"),
+        PathBuf::from("/usr/share"),
         home.join(".local/opt"),
         home.join(".local/share"),
     ];
@@ -469,15 +550,52 @@ pub fn find_js_targets(extra: &[PathBuf]) -> Vec<PathBuf> {
     if existing.is_empty() { unique.into_iter().take(2).collect() } else { existing }
 }
 
+// --- очистка V8-кеша Electron IDE после патча main.js ----------------------
+
+pub fn clear_ide_v8_cache() -> usize {
+    let mut profile_dirs = Vec::new();
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = env::var_os("APPDATA") {
+            let base = PathBuf::from(appdata);
+            profile_dirs.push(base.join("Antigravity IDE"));
+            profile_dirs.push(base.join("Antigravity"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let base = home_dir().join("Library").join("Application Support");
+        profile_dirs.push(base.join("Antigravity IDE"));
+        profile_dirs.push(base.join("Antigravity"));
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let base = env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join(".config"));
+        profile_dirs.push(base.join("Antigravity IDE"));
+        profile_dirs.push(base.join("Antigravity"));
+    }
+
+    let mut cleared = 0;
+    for prof in profile_dirs {
+        for sub in [prof.join("CachedData"), prof.join("Code Cache").join("js")] {
+            if sub.is_dir() && fs::remove_dir_all(&sub).is_ok() {
+                cleared += 1;
+            }
+        }
+    }
+    cleared
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn sha1_matches_standard_vector() {
-        // SHA-1("abc") = a9993e364706816aba3e25717850c26c9cd0d89d
         assert_eq!(sha1_hex12(b"abc"), "a9993e364706");
-        // SHA-1("") = da39a3ee5e6b4b0d3255bfef95601890afd80709
         assert_eq!(sha1_hex12(b""), "da39a3ee5e6b");
     }
 

@@ -1,4 +1,6 @@
-use std::sync::mpsc::{self, Receiver};
+// SPDX-License-Identifier: GPL-3.0-only
+
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
 use eframe::egui;
@@ -81,14 +83,31 @@ impl AgUnblockApp {
     }
 
     fn poll_task(&mut self) {
+        let mut clear = false;
         if let Some(rx) = &self.rx {
-            if let Ok(res) = rx.try_recv() {
-                self.last_title = res.title;
-                self.output = res.body;
-                self.last_ok = res.ok;
-                self.busy_label.clear();
-                self.rx = None;
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.last_title = res.title;
+                    self.output = res.body;
+                    self.last_ok = res.ok;
+                    clear = true;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.last_title = self.busy_label.clone();
+                    self.output = tr(
+                        "Ошибка: фоновая задача завершилась аварийно.",
+                        "Error: background task terminated unexpectedly.",
+                    )
+                    .into();
+                    self.last_ok = Some(false);
+                    clear = true;
+                }
+                Err(TryRecvError::Empty) => {}
             }
+        }
+        if clear {
+            self.busy_label.clear();
+            self.rx = None;
         }
     }
 

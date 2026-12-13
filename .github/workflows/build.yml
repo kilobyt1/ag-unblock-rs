@@ -66,7 +66,8 @@ jobs:
         run: |
           cargo build --release --target ${{ matrix.target }}
           if [ "${{ matrix.archive }}" = "true" ]; then
-            tar -czf "${{ matrix.artifact }}" -C "target/${{ matrix.target }}/release" "${{ matrix.bin }}"
+            cp LICENSE "target/${{ matrix.target }}/release/LICENSE"
+            tar -czf "${{ matrix.artifact }}" -C "target/${{ matrix.target }}/release" "${{ matrix.bin }}" LICENSE
           else
             cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "${{ matrix.artifact }}"
           fi
