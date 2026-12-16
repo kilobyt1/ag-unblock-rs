@@ -1,90 +1,82 @@
-# ag-unblock-rs
+<h1 align="center">ag-unblock-rs</h1>
 
-**[Русский](README.md) | [English](README_EN.md)**
+<p align="center">
+  Lightweight Rust utility with a native <strong>egui</strong> GUI and CLI to remove client-side regional restrictions in <strong>Google Antigravity</strong> (Desktop 2.0, IDE, CLI) and verify DNS / TLS / GeoIP on <strong>Windows</strong>, <strong>Linux</strong>, and <strong>macOS</strong> (Apple Silicon &amp; Intel).
+</p>
 
-Компактная Rust-версия утилиты для снятия клиентской региональной блокировки Google Antigravity (2.0 Desktop, IDE, CLI) на Linux, Windows и macOS (Apple Silicon `arm64` и Intel `x64`).
+<p align="center">
+  <a href="https://github.com/kilobyt1/ag-unblock-rs/releases/latest"><img src="https://img.shields.io/github/v/release/kilobyt1/ag-unblock-rs" alt="Release"></a>
+  <a href="https://github.com/kilobyt1/ag-unblock-rs/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/kilobyt1/ag-unblock-rs/build.yml?label=build" alt="Build"></a>
+  <a href="https://github.com/kilobyt1/ag-unblock-rs/releases"><img src="https://img.shields.io/github/downloads/kilobyt1/ag-unblock-rs/total" alt="Downloads"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/kilobyt1/ag-unblock-rs" alt="License"></a>
+  <a href="https://t.me/+_jsj3pvTqwc4Yzg6"><img src="https://img.shields.io/badge/Telegram-Chat-26A5E4?logo=telegram&logoColor=white" alt="Telegram Chat"></a>
+</p>
 
-Без локального прокси и без изменения системного DNS — сетевой уровень (DNS-подмена или системный VPN) настраивается отдельно на стороне ОС, а утилита патчит клиентский гейт и проверяет прохождение трафика до gate-хостов.
+<p align="center">
+  Documentation: <strong>🇬🇧 English</strong> · <a href="README.ru.md">🇷🇺 Русский</a>
+</p>
 
-Видеоинструкция: https://youtu.be/8Q700iW13E8
+No local proxy, no background services, no system DNS / NRPT / hosts modifications — network routing (system VPN in TUN mode or SmartDNS / SNI-proxy, e.g. via [warpforge](https://github.com/kilobyt1/warpforge)) is handled externally, while `ag-unblock` patches local client gates and verifies your DNS, TLS certificates, IPv4/IPv6, and Google GeoIP.
 
-## Возможности
+Video guide: https://youtu.be/8Q700iW13E8
 
-- Единый бинарь без внешних зависимостей (на Windows требуются только штатные системные DLL).
-- **Клиентский патч бинарей**: переименование литерала `ineligible` → `inexigible` (10 байт → 10 байт, смещения и размер файла сохраняются) в `language_server` / `language_server*.exe` и `agy` / `agy.exe`. На macOS после патча автоматически выполняется ad-hoc переподпись (`codesign --force --sign -`).
-- **Патч IDE (`main.js`)**: переписывает обработчик входа до `AUTH_SUCCESS` с `userTier: pro`, проверяет баланс `{}` и синтаксис через `node --check` (при отсутствии Node.js на Windows есть флаг `--no-node`).
-- **Бэкапы и атомарный откат**: сохраняет оригиналы в `backup/` рядом с бинарником (`<файл>.<sha1 пути[:12]>`), перезапись через временный файл (`write_atomic`).
-- **Проверка сети (`verify`)**: системный DNS + TLS-проверка через `rustls` / `webpki-roots` / `x509-parser` + пробный запрос `POST /v1internal:loadCodeAssist` (ожидается HTTP 401 `UNAUTHENTICATED`).
+## Features
 
-## Использование
+- **Native `egui` GUI + full CLI**: double-click or run without arguments to open the GUI (with automatic fallback to an interactive console menu on headless/SSH systems or via `--cli`).
+- **Single self-contained binary**: Linux x64 (`Ubuntu 22.04+` / `glibc 2.35`), static CRT Windows x64 (no `VCRUNTIME140.dll`), and native macOS (`arm64` + `x64`).
+- **Client binary patch**: replaces the 10-byte protobuf literal `ineligible` → `inexigible` in `language_server` and `agy` using SIMD (`memchr::memmem`) without shifting offsets or changing file size. On macOS, automatically runs ad-hoc `codesign` before atomic replacement and re-signs the parent `.app` bundle.
+- **IDE JS patch (`main.js`)**: minimal `isGoogleInternal` gate patch in the sign-in handler, syntax-checked via `node --check` (or `--no-node`), with automatic Electron V8 bytecode cache cleanup.
+- **Safe backups & atomic revert**: preserves symlinks, saves atomic backups to `backup/` (falling back to user data dir if the binary folder is read-only), and supports atomic revert.
+- **Network & GeoIP diagnostics (`verify`)**: checks system DNS, Google TLS certificates (`rustls` + `webpki-roots`), loopback leftovers, Cloudflare IPv4/IPv6 trace, WARP `DME` node warning, Google GeoIP (`policies.google.com`), and probes `POST /v1internal:loadCodeAssist` (expecting HTTP `401 UNAUTHENTICATED`).
+- **Bilingual UI (EN / RU)**: auto-detects OS locale, switchable in the GUI, console menu (`8`), via `--lang en|ru`, or `AG_UNBLOCK_LANG=en`.
 
-Запуск без аргументов (или двойным кликом) открывает **нативный GUI** (`egui`) со всеми действиями, статусом и окном «О программе». Если графической среды нет (например, по SSH), утилита автоматически открывает консольное меню (его также можно запустить явно через `ag-unblock --cli`):
+## Download
 
-```text
-=== ag-unblock ===
-Чат поддержки: https://t.me/+_jsj3pvTqwc4Yzg6
-  1. Статус (файлы и DNS)
-  2. Применить патч (apply)
-  3. Применить патч без проверки Node.js (apply --no-node)
-  4. Откатить патч (revert)
-  5. Проверить сеть и сертификаты (verify)
-  6. Открыть чат поддержки (Telegram)
-  7. Добавить папку/файл вручную
-  8. Язык / Language: RU -> EN
-  0. Выход
-```
+Prebuilt binaries for Windows, Linux, and macOS are available on the [Releases page](https://github.com/kilobyt1/ag-unblock-rs/releases/latest):
 
-Язык интерфейса (**RU / EN**) определяется автоматически по локали системы; его можно переключить пунктом `8` в меню, флагом `--lang en` / `--lang ru` или переменной `AG_UNBLOCK_LANG=en`.
+- **Windows x64**: `ag-unblock-windows-x64.exe`
+- **Linux x64**: `ag-unblock-linux-x64`
+- **macOS Apple Silicon (M1–M4)**: `ag-unblock-macos-arm64.tar.gz`
+- **macOS Intel**: `ag-unblock-macos-x64.tar.gz`
 
-Чат поддержки (Telegram): https://t.me/+_jsj3pvTqwc4Yzg6
+## Usage
 
-Также поддерживается прямой CLI-режим:
+Run without arguments (or double-click) to open the **native GUI**. On headless systems (e.g. SSH), it automatically falls back to the interactive console menu (also available via `ag-unblock --cli`).
 
-```bash
-ag-unblock status                    # состояние целей и DNS
-ag-unblock apply [--no-node]         # наложить патчи (с сохранением оригиналов в backup/)
-ag-unblock revert                    # откатить все файлы из backup/
-ag-unblock verify                    # проверка DNS, TLS, IPv4/IPv6, геолокации Google и 401
-ag-unblock add-path "/путь/к/папке"  # сохранить кастомную папку/файл в paths.txt
-```
-
-К `status`, `apply` и `revert` можно также передавать `--path "<путь>"` разово.
-
-На Windows перед `apply` / `revert` закройте Antigravity / Antigravity IDE / `agy.exe`.
-
-### macOS (Apple Silicon и Intel)
-
-Скачайте архив под вашу архитектуру (`ag-unblock-macos-arm64.tar.gz` для M1–M4 или `ag-unblock-macos-x64.tar.gz` для Intel) из [Releases](../../releases), распакуйте и запустите в Терминале:
+Direct CLI commands:
 
 ```bash
-tar -xzf ag-unblock-macos-arm64.tar.gz
-xattr -dr com.apple.quarantine ./ag-unblock 2>/dev/null
-chmod +x ./ag-unblock
+ag-unblock status                    # check binaries, IDE main.js, and DNS
+ag-unblock apply [--no-node]         # apply patches (saves originals to backup/)
+ag-unblock revert                    # restore original files from backup/
+ag-unblock verify                    # check DNS, TLS, IPv4/IPv6, Google GeoIP, and API 401
+ag-unblock add-path "/custom/path"   # save a custom install folder/file to paths.txt
+ag-unblock --cli                     # open interactive console menu
+```
+
+You can also pass `--path "<path>"` to scope `status`, `apply`, or `revert` strictly to a specific folder/file, and `--lang en` / `--lang ru` to force the UI language.
+
+### macOS Notes
+
+Download and run via Terminal (downloading with `curl` avoids macOS Gatekeeper quarantine prompts):
+
+```bash
+curl -fsSL https://github.com/kilobyt1/ag-unblock-rs/releases/latest/download/ag-unblock-macos-arm64.tar.gz | tar -xz
 ./ag-unblock
 ```
+*(For Intel Macs, replace `arm64` with `x64`.)*
 
-*(Если для записи в `/Applications/Antigravity.app` или `/Applications/Antigravity IDE.app` не хватает прав, запустите через `sudo ./ag-unblock`.)*
+If macOS blocks writing inside `/Applications/Antigravity.app` (App Management / TCC), grant your Terminal app permission in **System Settings → Privacy & Security → App Management**, restart Terminal, and run again (or use `sudo ./ag-unblock`).
 
-## Сборка
-
-### Linux
+## Build from Source
 
 ```bash
 cargo build --release
 ```
 
-### Windows (x86_64-pc-windows-gnu)
+On Linux, install OpenGL / X11 / Wayland dev headers (`libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libgl1-mesa-dev libwayland-dev` on Debian/Ubuntu).
 
-На Windows без установленного MSVC проект компилируется с помощью [w64devkit](https://github.com/skeeto/w64devkit) (нужен для сборки C-части `ring`). Чтобы не перехватывать штатный линкер `rust-mingw`, передавайте `CC` и `AR` напрямую без добавления `w64devkit\bin` в `PATH`:
+## License & Support
 
-```powershell
-$env:CC = 'C:\w64devkit\bin\gcc.exe'
-$env:AR = 'C:\w64devkit\bin\ar.exe'
-cargo build --release
-```
-
-Готовые бинарники под Linux x64, Windows x64 и macOS (Apple Silicon `arm64` / Intel `x64`) доступны в [Releases](../../releases).
-
-## Контрибьюторы
-
-- **Google Gemini** — кроссплатформенный порт на Rust, сборка под Linux/Windows/macOS и отладка.
+- Support chat (Telegram): https://t.me/+_jsj3pvTqwc4Yzg6
+- Licensed under the [GNU GPL v3.0](LICENSE).
