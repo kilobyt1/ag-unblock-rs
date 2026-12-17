@@ -14,14 +14,20 @@ use crate::paths::{backup_path, canonicalize_or_self, clear_ide_v8_cache, ensure
 
 pub const OLD: &[u8] = b"ineligible";
 pub const NEW: &[u8] = b"inexigible";
-pub const JS_PATCH_MARKER: &[u8] = b".resetIsTierGCPTos(),true/*ag-unblock*/)";
+const JS_PATCH_PREFIX: &[u8] = b".resetIsTierGCPTos(),true/*ag-unblock:";
+const JS_PATCH_LEGACY: &[u8] = b".resetIsTierGCPTos(),true/*ag-unblock*/)";
 
 // Минималистичный патч условия `isGoogleInternal` в обработчике входа IDE:
-// включает встроенную ветку Google-входа без переписывания тела функции.
+// сохраняет оригинальное выражение в комментарии для обратимости без бэкапа.
 const JS_PATTERN: &str = r"(\.resetIsTierGCPTos\(\),)(this\.[A-Za-z_$0-9]+\.isGoogleInternal)\)";
+const JS_REVERT_PATTERN: &str = r"(\.resetIsTierGCPTos\(\),)true/\*ag-unblock:(this\.[A-Za-z_$0-9]+\.isGoogleInternal)\*/\)";
 
 pub fn js_regex() -> Regex {
     RegexBuilder::new(JS_PATTERN).unicode(false).build().expect("valid regex")
+}
+
+fn js_revert_regex() -> Regex {
+    RegexBuilder::new(JS_REVERT_PATTERN).unicode(false).build().expect("valid regex")
 }
 
 // --- атомарная запись (с сохранением симлинков и PID в .tmp) ---------------
@@ -261,17 +267,63 @@ pub fn patch_binary(p: &Path) -> String {
 
 pub fn revert_file(p: &Path, label: &str) -> String {
     let target = canonicalize_or_self(p);
+    let is_js = target
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("js"))
+        .unwrap_or(false);
+
+    // Защита от даунгрейда: если файл на диске уже чистый (например, после обновления Antigravity),
+    // не перезаписываем его старым бэкапом.
+    if target.is_file() {
+        if let Ok(cur) = fs::read(&target) {
+            let currently_patched = if is_js {
+                is_js_patched(&cur)
+            } else {
+                count_subslice(&cur, NEW) > 0
+            };
+            if !currently_patched {
+                return tr("уже чистый — откат не нужен", "already clean — revert not needed").into();
+            }
+        }
+    }
+
     let b = backup_path(&target);
     if !b.exists() {
-        // На Linux/Windows бинарный патч обратим на месте даже без бэкапа
-        #[cfg(not(target_os = "macos"))]
         if target.is_file() {
-            let is_js = target
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.eq_ignore_ascii_case("js"))
-                .unwrap_or(false);
-            if !is_js {
+            if is_js {
+                if let Ok(cur) = fs::read(&target) {
+                    let rev_re = js_revert_regex();
+                    if let Some(caps) = rev_re.captures(&cur) {
+                        let m = caps.get(0).unwrap();
+                        let prefix = caps.get(1).unwrap().as_bytes();
+                        let orig_expr = caps.get(2).unwrap().as_bytes();
+                        let mut restored = Vec::with_capacity(cur.len());
+                        restored.extend_from_slice(&cur[..m.start()]);
+                        restored.extend_from_slice(prefix);
+                        restored.extend_from_slice(orig_expr);
+                        restored.push(b')');
+                        restored.extend_from_slice(&cur[m.end()..]);
+                        return match write_atomic_inner(&target, &restored, false) {
+                            Ok(()) => {
+                                let _ = clear_ide_v8_cache();
+                                #[cfg(target_os = "macos")]
+                                if let Err(e) = resign_parent_app_bundle(&target) {
+                                    return format!(
+                                        "{}, {}: {e}",
+                                        tr("откачено на месте", "reverted in-place"),
+                                        tr("ОШИБКА переподписи .app", ".app codesign ERROR")
+                                    );
+                                }
+                                tr("откачено на месте", "reverted in-place").into()
+                            }
+                            Err(msg) => msg,
+                        };
+                    }
+                }
+            } else {
+                // На Linux/Windows бинарный патч обратим на месте байт-в-байт даже без бэкапа
+                #[cfg(not(target_os = "macos"))]
                 if let Ok(mut data) = fs::read(&target) {
                     if count_subslice(&data, NEW) > 0 {
                         let reverted = replace_subslice(&mut data, NEW, OLD);
@@ -292,6 +344,9 @@ pub fn revert_file(p: &Path, label: &str) -> String {
     };
     match write_atomic_inner(&target, &data, false) {
         Ok(()) => {
+            if is_js {
+                let _ = clear_ide_v8_cache();
+            }
             #[cfg(target_os = "macos")]
             {
                 if let Err(e) = resign_parent_app_bundle(&target) {
@@ -307,7 +362,7 @@ pub fn revert_file(p: &Path, label: &str) -> String {
 // --- JS-патч IDE -----------------------------------------------------------
 
 pub fn is_js_patched(data: &[u8]) -> bool {
-    count_subslice(data, JS_PATCH_MARKER) > 0
+    count_subslice(data, JS_PATCH_PREFIX) > 0 || count_subslice(data, JS_PATCH_LEGACY) > 0
 }
 
 pub fn patch_js(p: &Path, skip_node: bool) -> String {
@@ -329,9 +384,12 @@ pub fn patch_js(p: &Path, skip_node: bool) -> String {
 
     let m = caps.get(0).unwrap();
     let prefix = caps.get(1).unwrap().as_bytes();
-    let mut replacement = Vec::with_capacity(prefix.len() + 20);
+    let orig_expr = caps.get(2).unwrap().as_bytes();
+    let mut replacement = Vec::with_capacity(prefix.len() + orig_expr.len() + 24);
     replacement.extend_from_slice(prefix);
-    replacement.extend_from_slice(b"true/*ag-unblock*/)");
+    replacement.extend_from_slice(b"true/*ag-unblock:");
+    replacement.extend_from_slice(orig_expr);
+    replacement.extend_from_slice(b"*/)");
 
     let mut patched = Vec::with_capacity(data.len() - (m.end() - m.start()) + replacement.len());
     patched.extend_from_slice(&data[..m.start()]);
@@ -443,6 +501,23 @@ mod tests {
 
         let rev = revert_file(&file, "IDE");
         assert!(rev.contains("откачено") || rev.contains("reverted"), "unexpected rev: {rev}");
+        assert_eq!(fs::read(&file).unwrap(), sample);
+
+        // Повторный откат уже чистого файла не должен его трогать
+        let rev_clean = revert_file(&file, "IDE");
+        assert!(
+            rev_clean.contains("чистый") || rev_clean.contains("clean"),
+            "expected already-clean message, got: {rev_clean}"
+        );
+
+        // Откат JS на месте БЕЗ бэкапа
+        let _ = patch_js(&file, true);
+        let _ = fs::remove_file(backup_path(&file));
+        let rev_inplace = revert_file(&file, "IDE");
+        assert!(
+            rev_inplace.contains("на месте") || rev_inplace.contains("in-place"),
+            "expected in-place revert, got: {rev_inplace}"
+        );
         assert_eq!(fs::read(&file).unwrap(), sample);
 
         let _ = fs::remove_dir_all(&dir);

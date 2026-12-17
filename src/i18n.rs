@@ -3,7 +3,7 @@
 use std::env;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-static IS_RU: AtomicBool = AtomicBool::new(true);
+static IS_RU: AtomicBool = AtomicBool::new(false);
 
 pub fn is_ru() -> bool {
     IS_RU.load(Ordering::Relaxed)
@@ -15,28 +15,6 @@ pub fn set_ru(v: bool) {
 
 pub fn tr<'a>(ru: &'a str, en: &'a str) -> &'a str {
     if is_ru() { ru } else { en }
-}
-
-#[cfg(windows)]
-fn detect_system_ru() -> bool {
-    extern "system" {
-        fn GetUserDefaultUILanguage() -> u16;
-    }
-    let id = unsafe { GetUserDefaultUILanguage() };
-    (id & 0x03ff) == 0x19 // LANG_RUSSIAN
-}
-
-#[cfg(not(windows))]
-fn detect_system_ru() -> bool {
-    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-        if let Ok(val) = env::var(var) {
-            let v = val.trim().to_lowercase();
-            if !v.is_empty() && v != "c" && v != "posix" {
-                return v.starts_with("ru");
-            }
-        }
-    }
-    false
 }
 
 pub fn init_language(args: &[String]) -> Vec<String> {
@@ -68,7 +46,7 @@ pub fn init_language(args: &[String]) -> Vec<String> {
             i += 1;
         }
     }
-    set_ru(forced.unwrap_or_else(detect_system_ru));
+    set_ru(forced.unwrap_or(false));
     rest
 }
 

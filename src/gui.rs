@@ -123,6 +123,94 @@ impl AgUnblockApp {
         ui.add(btn).on_hover_text(hint)
     }
 
+    fn draw_lang_button(ui: &mut egui::Ui) -> egui::Response {
+        let ru = is_ru();
+        let label = if ru { "RU / EN" } else { "EN / RU" };
+        let desired = egui::vec2(96.0, 28.0);
+        let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+
+        if ui.is_rect_visible(rect) {
+            let visuals = ui.style().interact(&resp);
+            let bg = if resp.hovered() {
+                egui::Color32::from_rgb(56, 68, 86)
+            } else {
+                egui::Color32::from_rgb(42, 50, 62)
+            };
+            let stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(90, 115, 150));
+            let p = ui.painter();
+            p.rect(rect, 4.0, bg, stroke);
+
+            // Мини-флаг 20x13 слева внутри кнопки (работает без эмодзи-шрифтов на всех ОС)
+            let fw = 20.0;
+            let fh = 13.0;
+            let fx = rect.left() + 8.0;
+            let fy = rect.center().y - fh * 0.5;
+            let flag_rect = egui::Rect::from_min_size(egui::pos2(fx, fy), egui::vec2(fw, fh));
+
+            if ru {
+                let h3 = fh / 3.0;
+                p.rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(fx, fy), egui::vec2(fw, h3)),
+                    0.0,
+                    egui::Color32::from_rgb(245, 245, 245),
+                );
+                p.rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(fx, fy + h3), egui::vec2(fw, h3)),
+                    0.0,
+                    egui::Color32::from_rgb(0, 82, 180),
+                );
+                p.rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(fx, fy + 2.0 * h3), egui::vec2(fw, h3)),
+                    0.0,
+                    egui::Color32::from_rgb(216, 40, 40),
+                );
+            } else {
+                // Флаг UK (синий фон + белый и красный кресты)
+                p.rect_filled(flag_rect, 0.0, egui::Color32::from_rgb(1, 33, 105));
+                let cx = flag_rect.center().x;
+                let cy = flag_rect.center().y;
+                // Диагонали
+                let w_stroke = egui::Stroke::new(2.0, egui::Color32::WHITE);
+                p.line_segment([flag_rect.left_top(), flag_rect.right_bottom()], w_stroke);
+                p.line_segment([flag_rect.left_bottom(), flag_rect.right_top()], w_stroke);
+                // Белый прямой крест
+                p.rect_filled(
+                    egui::Rect::from_center_size(egui::pos2(cx, cy), egui::vec2(fw, 4.2)),
+                    0.0,
+                    egui::Color32::WHITE,
+                );
+                p.rect_filled(
+                    egui::Rect::from_center_size(egui::pos2(cx, cy), egui::vec2(4.2, fh)),
+                    0.0,
+                    egui::Color32::WHITE,
+                );
+                // Красный прямой крест
+                let red = egui::Color32::from_rgb(200, 16, 46);
+                p.rect_filled(
+                    egui::Rect::from_center_size(egui::pos2(cx, cy), egui::vec2(fw, 2.2)),
+                    0.0,
+                    red,
+                );
+                p.rect_filled(
+                    egui::Rect::from_center_size(egui::pos2(cx, cy), egui::vec2(2.2, fh)),
+                    0.0,
+                    red,
+                );
+            }
+            p.rect_stroke(flag_rect, 0.0, egui::Stroke::new(0.5, egui::Color32::from_rgb(120, 125, 135)));
+
+            p.text(
+                egui::pos2(fx + fw + 8.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                label,
+                egui::FontId::proportional(13.5),
+                visuals.text_color(),
+            );
+        }
+
+        resp.on_hover_text(tr("Переключить язык: RU → EN", "Switch language: EN → RU"))
+    }
+
     fn draw_about_window(&mut self, ctx: &egui::Context) {
         if !self.show_about {
             return;
@@ -181,12 +269,7 @@ impl eframe::App for AgUnblockApp {
             ui.horizontal(|ui| {
                 ui.heading(format!("ag-unblock v{}", env!("CARGO_PKG_VERSION")));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let lang_btn = if is_ru() { "EN" } else { "RU" };
-                    if ui
-                        .button(lang_btn)
-                        .on_hover_text(tr("Переключить язык на английский", "Switch language to Russian"))
-                        .clicked()
-                    {
+                    if Self::draw_lang_button(ui).clicked() {
                         set_ru(!is_ru());
                     }
                     if ui.button(tr("О программе", "About")).clicked() {

@@ -80,6 +80,7 @@ pub fn is_blocked_country(c: &str) -> bool {
             | "KP"
             | "SY"
             | "CU"
+            | "ZZ"
             | "RUSSIA"
             | "BELARUS"
             | "CHINA"
@@ -87,6 +88,7 @@ pub fn is_blocked_country(c: &str) -> bool {
             | "NORTH KOREA"
             | "SYRIA"
             | "CUBA"
+            | "UNKNOWN REGION"
     )
 }
 

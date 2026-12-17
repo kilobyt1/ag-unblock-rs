@@ -28,7 +28,7 @@ Video guide: https://youtu.be/8Q700iW13E8
 - **IDE JS patch (`main.js`)**: minimal `isGoogleInternal` gate patch in the sign-in handler, syntax-checked via `node --check` (or `--no-node`), with automatic Electron V8 bytecode cache cleanup.
 - **Safe backups & atomic revert**: preserves symlinks, saves atomic backups to `backup/` (falling back to user data dir if the binary folder is read-only), and supports atomic revert.
 - **Network & GeoIP diagnostics (`verify`)**: checks system DNS, Google TLS certificates (`rustls` + `webpki-roots`), loopback leftovers, Cloudflare IPv4/IPv6 trace, WARP `DME` node warning, Google GeoIP (`policies.google.com`), and probes `POST /v1internal:loadCodeAssist` (expecting HTTP `401 UNAUTHENTICATED`).
-- **Bilingual UI (EN / RU)**: auto-detects OS locale, switchable in the GUI, console menu (`8`), via `--lang en|ru`, or `AG_UNBLOCK_LANG=en`.
+- **Bilingual UI (EN / RU)**: English by default, switchable anytime via the flag button in the GUI, console menu (`8`), `--lang ru|en`, or `AG_UNBLOCK_LANG=ru`.
 
 ## Download
 
