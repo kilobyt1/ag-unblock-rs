@@ -28,6 +28,7 @@ Video guide: https://youtu.be/8Q700iW13E8
 - **IDE JS patch (`main.js`)**: minimal `isGoogleInternal` gate patch in the sign-in handler, syntax-checked via `node --check` (or `--no-node`), with automatic Electron V8 bytecode cache cleanup.
 - **Safe backups & atomic revert**: preserves symlinks, saves atomic backups to `backup/` (falling back to user data dir if the binary folder is read-only), and supports atomic revert.
 - **Network & GeoIP diagnostics (`verify`)**: checks system DNS, Google TLS certificates (`rustls` + `webpki-roots`), loopback leftovers, Cloudflare IPv4/IPv6 trace, WARP `DME` node warning, Google GeoIP (`policies.google.com`), and probes `POST /v1internal:loadCodeAssist` (expecting HTTP `401 UNAUTHENTICATED`).
+- **Google Flow browser extension (`Google Flow` tab / `flow-ext`)**: built-in Manifest V3 extension (zero extra permissions, zero telemetry) extracted on demand with a step-by-step install guide to remove the client-side region gate on `flow.google.com` when used with your own VPN.
 - **Bilingual UI (EN / RU)**: English by default, switchable anytime via the flag button in the GUI, console menu (`8`), `--lang ru|en`, or `AG_UNBLOCK_LANG=ru`.
 
 ## Download
@@ -50,6 +51,7 @@ ag-unblock status                    # check binaries, IDE main.js, and DNS
 ag-unblock apply [--no-node]         # apply patches (saves originals to backup/)
 ag-unblock revert                    # restore original files from backup/
 ag-unblock verify                    # check DNS, TLS, IPv4/IPv6, Google GeoIP, and API 401
+ag-unblock flow-ext                  # extract Google Flow browser extension + install guide
 ag-unblock add-path "/custom/path"   # save a custom install folder/file to paths.txt
 ag-unblock --cli                     # open interactive console menu
 ```

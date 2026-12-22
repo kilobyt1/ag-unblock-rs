@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
 use eframe::egui;
 
+use crate::flow_ext::{extract_flow_extension, flow_ext_dir, open_folder, FLOW_URL};
 use crate::i18n::{is_ru, set_ru, tr};
 use crate::net::run_verify_output;
 use crate::paths::save_custom_path;
@@ -19,7 +21,21 @@ struct TaskResult {
     ok: Option<bool>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveTab {
+    Antigravity,
+    GoogleFlow,
+}
+
+enum FlowStatus {
+    Extracted,
+    Copied,
+    ExtractErr(String),
+    OpenErr(String),
+}
+
 struct AgUnblockApp {
+    active_tab: ActiveTab,
     output: String,
     last_title: String,
     last_ok: Option<bool>,
@@ -27,6 +43,8 @@ struct AgUnblockApp {
     show_about: bool,
     rx: Option<Receiver<TaskResult>>,
     busy_label: String,
+    flow_ext_path: String,
+    flow_status: Option<FlowStatus>,
 }
 
 impl AgUnblockApp {
@@ -45,6 +63,7 @@ impl AgUnblockApp {
         cc.egui_ctx.set_style(style);
 
         let mut app = Self {
+            active_tab: ActiveTab::Antigravity,
             output: String::new(),
             last_title: String::new(),
             last_ok: None,
@@ -52,6 +71,8 @@ impl AgUnblockApp {
             show_about: false,
             rx: None,
             busy_label: String::new(),
+            flow_ext_path: flow_ext_dir().display().to_string(),
+            flow_status: None,
         };
         app.start_task(
             tr("Статус", "Status").to_string(),
@@ -59,6 +80,18 @@ impl AgUnblockApp {
             || (None, run_status_output(&[])),
         );
         app
+    }
+
+    fn trigger_flow_extract(&mut self) {
+        match extract_flow_extension() {
+            Ok(dir) => {
+                self.flow_ext_path = dir.display().to_string();
+                self.flow_status = Some(FlowStatus::Extracted);
+            }
+            Err(e) => {
+                self.flow_status = Some(FlowStatus::ExtractErr(e));
+            }
+        }
     }
 
     fn is_busy(&self) -> bool {
@@ -136,7 +169,7 @@ impl AgUnblockApp {
             } else {
                 egui::Color32::from_rgb(42, 50, 62)
             };
-            let stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(90, 115, 150));
+            let stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(90, 115, 150));
             let p = ui.painter();
             p.rect(rect, 4.0, bg, stroke);
 
@@ -170,7 +203,7 @@ impl AgUnblockApp {
                 let cx = flag_rect.center().x;
                 let cy = flag_rect.center().y;
                 // Диагонали
-                let w_stroke = egui::Stroke::new(2.0, egui::Color32::WHITE);
+                let w_stroke = egui::Stroke::new(2.0_f32, egui::Color32::WHITE);
                 p.line_segment([flag_rect.left_top(), flag_rect.right_bottom()], w_stroke);
                 p.line_segment([flag_rect.left_bottom(), flag_rect.right_top()], w_stroke);
                 // Белый прямой крест
@@ -197,7 +230,7 @@ impl AgUnblockApp {
                     red,
                 );
             }
-            p.rect_stroke(flag_rect, 0.0, egui::Stroke::new(0.5, egui::Color32::from_rgb(120, 125, 135)));
+            p.rect_stroke(flag_rect, 0.0, egui::Stroke::new(0.5_f32, egui::Color32::from_rgb(120, 125, 135)));
 
             p.text(
                 egui::pos2(fx + fw + 8.0, rect.center().y),
@@ -257,6 +290,206 @@ impl AgUnblockApp {
                 });
             });
         self.show_about = open;
+    }
+
+    fn draw_flow_tab(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let back_btn = egui::Button::new(
+                egui::RichText::new(tr("← Назад к Antigravity", "← Back to Antigravity")).size(14.0),
+            )
+            .min_size(egui::vec2(0.0, 34.0));
+            if ui.add(back_btn).clicked() {
+                self.active_tab = ActiveTab::Antigravity;
+            }
+            ui.add_space(6.0);
+            ui.heading(tr(
+                "Google Flow — расширение для браузера",
+                "Google Flow — Browser Extension",
+            ));
+        });
+
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(8.0);
+
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.label(tr(
+                "Снимает клиентскую проверку региона на flow.google.com поверх вашего VPN. Без лишних разрешений, телеметрии и сторонних серверов.",
+                "Removes the client-side region check on flow.google.com when used with your own VPN. Zero extra permissions, zero telemetry, zero external servers.",
+            ));
+
+            ui.add_space(10.0);
+
+            ui.label(
+                egui::RichText::new(tr(
+                    "Папка с распакованным расширением:",
+                    "Extracted extension folder:",
+                ))
+                .strong(),
+            );
+            ui.add_space(4.0);
+
+            ui.horizontal(|ui| {
+                let mut path_ro = self.flow_ext_path.as_str();
+                ui.add(
+                    egui::TextEdit::singleline(&mut path_ro)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(ui.available_width() - 10.0),
+                );
+            });
+
+            ui.add_space(6.0);
+
+            ui.horizontal_wrapped(|ui| {
+                if Self::action_button(
+                    ui,
+                    tr("Открыть папку", "Open folder"),
+                    Some(egui::Color32::from_rgb(45, 92, 168)),
+                    tr(
+                        "Открыть папку с расширением в файловом менеджере",
+                        "Open the extracted extension folder in your file manager",
+                    ),
+                )
+                .clicked()
+                {
+                    let mut dir = PathBuf::from(&self.flow_ext_path);
+                    if !dir.is_dir() {
+                        self.trigger_flow_extract();
+                        dir = PathBuf::from(&self.flow_ext_path);
+                    }
+                    if dir.is_dir() {
+                        if let Err(e) = open_folder(&dir) {
+                            self.flow_status = Some(FlowStatus::OpenErr(e));
+                        }
+                    }
+                }
+
+                if Self::action_button(
+                    ui,
+                    tr("Копировать путь", "Copy path"),
+                    None,
+                    tr(
+                        "Скопировать путь к папке расширения в буфер обмена",
+                        "Copy the extension folder path to clipboard",
+                    ),
+                )
+                .clicked()
+                {
+                    ui.output_mut(|o| o.copied_text = self.flow_ext_path.clone());
+                    self.flow_status = Some(FlowStatus::Copied);
+                }
+
+                if Self::action_button(
+                    ui,
+                    tr("Перераспаковать", "Re-extract"),
+                    None,
+                    tr(
+                        "Заново записать manifest.json и flow-patch.js в папку",
+                        "Re-write manifest.json and flow-patch.js into the folder",
+                    ),
+                )
+                .clicked()
+                {
+                    self.trigger_flow_extract();
+                }
+
+                if Self::action_button(
+                    ui,
+                    tr("Открыть flow.google.com", "Open flow.google.com"),
+                    None,
+                    tr("Открыть Google Flow в браузере", "Open Google Flow in your browser"),
+                )
+                .clicked()
+                {
+                    open_url(FLOW_URL);
+                }
+            });
+
+            if let Some(st) = &self.flow_status {
+                ui.add_space(6.0);
+                let (ok, msg) = match st {
+                    FlowStatus::Extracted => (
+                        true,
+                        tr(
+                            "Расширение распаковано и готово к установке.",
+                            "Extension extracted and ready to load.",
+                        )
+                        .to_string(),
+                    ),
+                    FlowStatus::Copied => (
+                        true,
+                        tr("Путь скопирован в буфер обмена.", "Path copied to clipboard.")
+                            .to_string(),
+                    ),
+                    FlowStatus::ExtractErr(e) => (
+                        false,
+                        format!("{}: {e}", tr("Ошибка распаковки", "Extraction failed")),
+                    ),
+                    FlowStatus::OpenErr(e) => (
+                        false,
+                        format!("{}: {e}", tr("Не удалось открыть папку", "Failed to open folder")),
+                    ),
+                };
+                let color = if ok {
+                    egui::Color32::from_rgb(80, 220, 120)
+                } else {
+                    egui::Color32::from_rgb(245, 165, 65)
+                };
+                ui.label(egui::RichText::new(msg).color(color));
+            }
+
+            ui.add_space(12.0);
+
+            egui::Frame::group(ui.style())
+                .fill(egui::Color32::from_rgb(28, 31, 38))
+                .inner_margin(egui::Margin::same(12.0))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(
+                        egui::RichText::new(tr(
+                            "Как установить расширение (Chrome / Edge / Brave / Opera / Vivaldi / Яндекс):",
+                            "How to install (Chrome / Edge / Brave / Opera / Vivaldi):",
+                        ))
+                        .strong()
+                        .size(15.0),
+                    );
+                    ui.add_space(8.0);
+
+                    let steps = if is_ru() {
+                        [
+                            "1. Включите свой VPN (рекомендуется сервер США или Европы).",
+                            "2. Откройте в браузере страницу chrome://extensions (в Edge — edge://extensions).",
+                            "3. Включите «Режим разработчика» (переключатель в правом верхнем углу).",
+                            "4. Нажмите «Загрузить распакованное расширение» и выберите папку выше (или просто перетащите папку в окно браузера).",
+                            "5. Откройте или обновите https://flow.google.com (Ctrl+Shift+R).",
+                        ]
+                    } else {
+                        [
+                            "1. Turn on your VPN (US or EU server recommended).",
+                            "2. Open chrome://extensions in your browser (or edge://extensions in Edge).",
+                            "3. Enable Developer mode (toggle in the top-right corner).",
+                            "4. Click \"Load unpacked\" and select the folder above (or drag and drop the folder onto the page).",
+                            "5. Open or refresh https://flow.google.com (Ctrl+Shift+R).",
+                        ]
+                    };
+
+                    for step in steps {
+                        ui.label(step);
+                        ui.add_space(4.0);
+                    }
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(tr(
+                            "Примечание: не удаляйте распакованную папку — браузер загружает расширение напрямую из неё. Для работы по-прежнему нужен ваш VPN.",
+                            "Note: keep the extracted folder on disk — your browser loads the unpacked extension from it. Your own VPN is still required.",
+                        ))
+                        .color(egui::Color32::from_rgb(175, 183, 196)),
+                    );
+                });
+        });
     }
 }
 
@@ -319,10 +552,15 @@ impl eframe::App for AgUnblockApp {
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
+            if self.active_tab == ActiveTab::GoogleFlow {
+                self.draw_flow_tab(ui);
+                return;
+            }
+
             let busy = self.is_busy();
 
             ui.add_enabled_ui(!busy, |ui| {
-                ui.horizontal_wrapped(|ui| {
+                ui.horizontal(|ui| {
                     let h_apply = tr(
                         "Пропатчить бинари (language_server, agy) и IDE main.js с проверкой Node.js и сохранением бэкапов",
                         "Patch binaries (language_server, agy) and IDE main.js with Node.js syntax check and automatic backups",
@@ -391,7 +629,7 @@ impl eframe::App for AgUnblockApp {
                     );
                     if Self::action_button(
                         ui,
-                        tr("Проверить сеть (verify)", "Verify network"),
+                        tr("Проверить сеть", "Verify network"),
                         None,
                         h_verify,
                     )
@@ -406,6 +644,24 @@ impl eframe::App for AgUnblockApp {
                             },
                         );
                     }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let h_flow = tr(
+                            "Отдельная функция: распаковать расширение для разблокировки Google Flow (поверх VPN) и открыть инструкцию",
+                            "Separate feature: extract browser extension to unlock Google Flow (with your VPN) and view install guide",
+                        );
+                        if Self::action_button(
+                            ui,
+                            "Google Flow",
+                            Some(egui::Color32::from_rgb(45, 92, 168)),
+                            h_flow,
+                        )
+                        .clicked()
+                        {
+                            self.active_tab = ActiveTab::GoogleFlow;
+                            self.trigger_flow_extract();
+                        }
+                    });
                 });
 
                 ui.add_space(6.0);
@@ -463,8 +719,8 @@ impl eframe::App for AgUnblockApp {
 pub fn run_gui() -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([820.0, 580.0])
-            .with_min_inner_size([580.0, 400.0])
+            .with_inner_size([880.0, 580.0])
+            .with_min_inner_size([780.0, 420.0])
             .with_title(format!("ag-unblock v{}", env!("CARGO_PKG_VERSION"))),
         ..Default::default()
     };

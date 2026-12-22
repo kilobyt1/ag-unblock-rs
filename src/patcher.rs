@@ -58,6 +58,7 @@ fn format_write_err(e: &io::Error, label: &str) -> String {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn find_parent_app_bundle(p: &Path) -> Option<PathBuf> {
     for anc in p.ancestors().skip(1) {
         if let Some(ext) = anc.extension().and_then(|e| e.to_str()) {

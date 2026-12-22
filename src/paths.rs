@@ -103,7 +103,7 @@ fn fallback_data_dir() -> PathBuf {
     }
 }
 
-fn state_root() -> PathBuf {
+pub fn state_root() -> PathBuf {
     if let Ok(exe) = env::current_exe() {
         if let Some(parent) = exe.parent() {
             if dir_is_writable(parent) {
@@ -221,7 +221,8 @@ pub fn expand_custom_path(p: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
                     let skip_ext = lower.ends_with(".json")
                         || lower.ends_with(".js")
                         || lower.ends_with(".txt")
-                        || lower.ends_with(".tmp");
+                        || lower.ends_with(".tmp")
+                        || lower.contains(".bak");
                     if skip_ext {
                         continue;
                     }
@@ -294,6 +295,15 @@ pub fn save_custom_path(raw: &str) -> String {
     )
 }
 
+pub fn has_bak_component(p: &Path) -> bool {
+    p.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .map(|s| s.to_lowercase().contains(".bak"))
+            .unwrap_or(false)
+    })
+}
+
 fn dedup_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -362,7 +372,7 @@ pub fn find_bin_targets(extra: &[PathBuf]) -> Vec<PathBuf> {
         let (cb, _) = expand_custom_path(&cp);
         out.extend(cb);
     }
-    dedup_paths(out)
+    dedup_paths(out).into_iter().filter(|p| !has_bak_component(p)).collect()
 }
 
 #[cfg(target_os = "macos")]
@@ -379,7 +389,7 @@ pub fn find_js_targets(extra: &[PathBuf]) -> Vec<PathBuf> {
         let (_, cj) = expand_custom_path(&cp);
         out.extend(cj);
     }
-    dedup_paths(out)
+    dedup_paths(out).into_iter().filter(|p| !has_bak_component(p)).collect()
 }
 
 #[cfg(all(not(windows), not(target_os = "macos")))]
@@ -393,7 +403,8 @@ fn linux_scan_antigravity_roots(base_dirs: &[PathBuf]) -> Vec<PathBuf> {
                     continue;
                 }
                 if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                    if name.to_lowercase().contains("antigravity") {
+                    let lower = name.to_lowercase();
+                    if lower.contains("antigravity") && !lower.contains(".bak") {
                         roots.push(p);
                     }
                 }
@@ -436,7 +447,10 @@ pub fn find_bin_targets(extra: &[PathBuf]) -> Vec<PathBuf> {
         let (cb, _) = expand_custom_path(&cp);
         out.extend(cb);
     }
-    let unique = dedup_paths(out);
+    let unique: Vec<PathBuf> = dedup_paths(out)
+        .into_iter()
+        .filter(|p| !has_bak_component(p))
+        .collect();
     let existing: Vec<PathBuf> = unique.iter().filter(|p| p.is_file()).cloned().collect();
     if existing.is_empty() { unique } else { existing }
 }
@@ -462,7 +476,10 @@ pub fn find_js_targets(extra: &[PathBuf]) -> Vec<PathBuf> {
         let (_, cj) = expand_custom_path(&cp);
         out.extend(cj);
     }
-    let unique = dedup_paths(out);
+    let unique: Vec<PathBuf> = dedup_paths(out)
+        .into_iter()
+        .filter(|p| !has_bak_component(p))
+        .collect();
     let existing: Vec<PathBuf> = unique.iter().filter(|p| p.is_file()).cloned().collect();
     if existing.is_empty() { unique } else { existing }
 }
@@ -527,7 +544,10 @@ pub fn find_bin_targets(extra: &[PathBuf]) -> Vec<PathBuf> {
         let (cb, _) = expand_custom_path(&cp);
         cands.extend(cb);
     }
-    let unique = dedup_paths(cands);
+    let unique: Vec<PathBuf> = dedup_paths(cands)
+        .into_iter()
+        .filter(|p| !has_bak_component(p))
+        .collect();
     let existing: Vec<PathBuf> = unique.iter().filter(|p| p.is_file()).cloned().collect();
     if existing.is_empty() { unique.into_iter().take(4).collect() } else { existing }
 }
@@ -545,7 +565,10 @@ pub fn find_js_targets(extra: &[PathBuf]) -> Vec<PathBuf> {
         let (_, cj) = expand_custom_path(&cp);
         cands.extend(cj);
     }
-    let unique = dedup_paths(cands);
+    let unique: Vec<PathBuf> = dedup_paths(cands)
+        .into_iter()
+        .filter(|p| !has_bak_component(p))
+        .collect();
     let existing: Vec<PathBuf> = unique.iter().filter(|p| p.is_file()).cloned().collect();
     if existing.is_empty() { unique.into_iter().take(2).collect() } else { existing }
 }
@@ -637,6 +660,23 @@ mod tests {
         assert_eq!(roots.len(), 1);
         let (bins, _) = expand_custom_path(&roots[0]);
         assert_eq!(bins, vec![ls]);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    #[test]
+    fn linux_scan_skips_bak_dirs() {
+        let base = env::temp_dir().join("ag_unblock_test_skip_bak");
+        let _ = fs::remove_dir_all(&base);
+        let good = base.join("antigravity");
+        let bak = base.join("antigravity.1107.bak");
+        let _ = fs::create_dir_all(&good);
+        let _ = fs::create_dir_all(&bak);
+
+        let roots = linux_scan_antigravity_roots(&[base.clone()]);
+        assert_eq!(roots, vec![good]);
+        assert!(has_bak_component(&bak.join("resources/app/out/main.js")));
 
         let _ = fs::remove_dir_all(&base);
     }

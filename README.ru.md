@@ -28,6 +28,7 @@
 - **Патч IDE (`main.js`)**: минималистичный патч условия `isGoogleInternal` в обработчике входа, проверка синтаксиса через `node --check` (или `--no-node`) и автоматическая очистка V8-кеша (`CachedData` / `Code Cache/js`).
 - **Безопасные бэкапы и атомарный откат**: сохраняет симлинки, атомарно пишет оригиналы в `backup/` (с fallback в пользовательскую папку, если каталог бинаря read-only) и поддерживает откат.
 - **Проверка сети (`verify`)**: системный DNS + проверка сертификатов Google (`rustls` + `webpki-roots`), детект `127.*`, Cloudflare IPv4/IPv6 trace, предупреждение про `colo=DME`, геолокация Google (`policies.google.com`) и пробный запрос `POST /v1internal:loadCodeAssist` (ожидается HTTP `401 UNAUTHENTICATED`).
+- **Расширение для Google Flow (вкладка `Google Flow` / `flow-ext`)**: встроенное Manifest V3 расширение (без лишних разрешений и телеметрии), которое распаковывается в один клик с пошаговой инструкцией для снятия клиентской проверки региона на `flow.google.com` поверх вашего VPN.
 - **Двуязычный интерфейс (EN / RU)**: английский по умолчанию, переключается в один клик кнопкой с флагом в GUI, пунктом `8` в консольном меню, флагом `--lang ru|en` или переменной `AG_UNBLOCK_LANG=ru`.
 
 ## Скачать
@@ -50,6 +51,7 @@ ag-unblock status                    # состояние целей и DNS
 ag-unblock apply [--no-node]         # наложить патчи (оригиналы сохраняются в backup/)
 ag-unblock revert                    # откатить файлы из backup/
 ag-unblock verify                    # проверка DNS, TLS, IPv4/IPv6, геолокации Google и 401
+ag-unblock flow-ext                  # распаковать расширение для Google Flow + гайд
 ag-unblock add-path "/путь/к/папке"  # сохранить нестандартный путь в paths.txt
 ag-unblock --cli                     # открыть консольное меню
 ```

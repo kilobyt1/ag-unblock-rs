@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+mod flow_ext;
 mod gui;
 mod i18n;
 mod net;
@@ -14,6 +15,7 @@ use std::panic;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
+use flow_ext::run_flow_ext_output;
 use i18n::{init_language, is_ru, set_ru, tr};
 use net::{cmd_verify, resolve_v4, AUTH_HOST, GATE_HOSTS};
 use patcher::{count_subslice, is_js_patched, patch_binary, patch_js, revert_file, NEW, OLD};
@@ -201,8 +203,9 @@ fn run_menu() -> ExitCode {
         println!("  6. {}", tr("Открыть чат поддержки (Telegram)", "Open support chat (Telegram)"));
         println!("  7. {}", tr("Добавить папку/файл вручную", "Add custom folder/file path"));
         println!("  8. {}", tr("Язык / Language: RU -> EN", "Language / Язык: EN -> RU"));
+        println!("  9. {}", tr("Google Flow (распаковать расширение для браузера)", "Google Flow (extract browser extension)"));
         println!("  0. {}", tr("Выход", "Exit"));
-        print!("\n{} [0-8]: ", tr("Выберите действие", "Select an action"));
+        print!("\n{} [0-9]: ", tr("Выберите действие", "Select an action"));
         let _ = io::stdout().flush();
 
         line.clear();
@@ -232,9 +235,12 @@ fn run_menu() -> ExitCode {
                 set_ru(!is_ru());
                 continue;
             }
+            "9" => {
+                println!("{}", run_flow_ext_output());
+            }
             "0" | "q" | "exit" => break,
             _ => {
-                println!("{}", tr("Неизвестный пункт. Введите цифру от 0 до 8.", "Unknown option. Enter a digit from 0 to 8."));
+                println!("{}", tr("Неизвестный пункт. Введите цифру от 0 до 9.", "Unknown option. Enter a digit from 0 to 9."));
                 continue;
             }
         }
@@ -295,6 +301,10 @@ fn main() -> ExitCode {
             println!("{}", save_custom_path(&args[1]));
             ExitCode::SUCCESS
         }
+        Some("flow-ext") => {
+            println!("{}", run_flow_ext_output());
+            ExitCode::SUCCESS
+        }
         Some("support") => {
             open_url(SUPPORT_URL);
             ExitCode::SUCCESS
@@ -303,8 +313,8 @@ fn main() -> ExitCode {
             eprintln!(
                 "{}",
                 tr(
-                    "Использование: ag-unblock [gui | --cli | status | apply [--no-node] | revert | verify | add-path <путь> | support] [--path <путь>] [--lang ru|en]",
-                    "Usage: ag-unblock [gui | --cli | status | apply [--no-node] | revert | verify | add-path <path> | support] [--path <path>] [--lang ru|en]"
+                    "Использование: ag-unblock [gui | --cli | status | apply [--no-node] | revert | verify | flow-ext | add-path <путь> | support] [--path <путь>] [--lang ru|en]",
+                    "Usage: ag-unblock [gui | --cli | status | apply [--no-node] | revert | verify | flow-ext | add-path <path> | support] [--path <path>] [--lang ru|en]"
                 )
             );
             ExitCode::from(2)
